@@ -300,36 +300,48 @@ class SimCameraRendererNode(Node):
 
     def _setup_pyvista_backend(self):
         self.pyvista_plotter = pv.Plotter(off_screen=True, window_size=(self.width, self.height), lighting="none")
-        # self.pyvista_plotter.set_background("#022032", top="#001018")
-        # self.pyvista_plotter.enable_lightkit()
         self.pyvista_plotter.set_background("#000000")
         self._load_pyvista_urdf_visual_meshes()
         self._add_pyvista_water_surface()
 
         ######
-        light_positions = [
-            (0.2, 0.185, 0.10265),
-            (0.2, -0.185, 0.10265),
-            (0.21, 0.185, -0.058),
-            (0.21, -0.185, -0.058),
-        ]
+        # light_positions = [
+        #     (0.2, 0.185, 0.10265),
+        #     (0.2, -0.185, 0.10265),
+        #     (0.21, 0.185, -0.058),
+        #     (0.21, -0.185, -0.058),
+        # ]
         self.rov_lights = []
+        light_frames = []
 
-        for position in light_positions:
+        if self.robot_description:
+            root = ET.fromstring(self.robot_description)
+
+            for link in root.findall("link"):
+                frame = link.get("name", "")
+
+                for prefix in self.render_prefixes:
+                    stem = f"{prefix}lumen_light"
+                    light_id = frame[len(stem):] if frame.startswith(stem) else ""
+
+                    if light_id.isdigit():
+                        light_frames.append(frame)
+                        break
+
+        for frame in sorted(set(light_frames)):
             light = pv.Light(
-                position=position,
-                focal_point=(position[0] + 1.0, position[1], position[2]),
-                color="white",
+                position=(0.0, 0.0, 0.0),
+                focal_point=(0.0, 0.0, 0.0),
+                color="#ffffff",
                 light_type="scene light",
                 positional=True,
                 cone_angle=67.5,
-                intensity=10.0,
+                intensity=0.0,
                 exponent=5.0,
             )
-
             light.attenuation_values = (1.0, 0.1, 0.05)
             self.pyvista_plotter.add_light(light)
-            self.rov_lights.append((light, np.array(position, dtype=float)))
+            self.rov_lights.append({"frame": frame, "light": light, "intensity": 10.0})
 
     def _create_passthrough_subscribers(self):
         for prefix in self.camera_prefixes:
@@ -544,6 +556,7 @@ class SimCameraRendererNode(Node):
             visual_index += 1
             self.mesh_frames[name] = (frame, actor)
             loaded_triangles += poly.n_cells
+
         self.get_logger().info(
             f"Loaded PyVista scene meshes={visual_index} triangles={loaded_triangles}"
         )
@@ -721,19 +734,24 @@ class SimCameraRendererNode(Node):
         if self.renderer_backend != "pyvista":
             return
 
-        base_pose = self._lookup_matrix("robot_1_base_link")
-        if base_pose is None:
-            return
+        local_forward = np.array([1.0, 0.0, 0.0])
 
-        rotation = base_pose[:3, :3]
-        translation = base_pose[:3, 3]
+        for entry in self.rov_lights:
+            frame = entry["frame"]
+            light = entry["light"]
+            transform = self._lookup_matrix(frame)
 
-        forward = np.array([1.0, 0.0, 0.0])
-        for light, local_position in self.rov_lights:
-            world_position = (rotation @ local_position + translation)
-            world_direction = rotation @ forward
-            light.position = tuple(world_position)
-            light.focal_point = tuple(world_position + world_direction)
+            if transform is None:
+                light.intensity = 0.0
+                continue
+
+            position = transform[:3, 3]
+            rotation = transform[:3, :3]
+            direction = rotation @ local_forward
+
+            light.position = tuple(position)
+            light.focal_point = tuple(position + direction)
+            light.intensity = entry["intensity"]
 
 
     def _update_scene_transforms(self):
