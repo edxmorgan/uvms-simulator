@@ -17,6 +17,16 @@ Start with :doc:`simlab_overview` for the project map, then
 guides describe runtime operation. The final guides cover sensors, perception
 streams, and extension work.
 
+Source code
+-----------
+
+* Evaluation framework: `UVMS simulator <https://github.com/edxmorgan/uvms-simulator>`_
+  and `SimLab <https://github.com/edxmorgan/uvms-simlab>`_.
+* Controller library: `source revision used by the manuscript
+  <https://github.com/edxmorgan/namor/tree/6234396c6e5c2efb001e4e8506e681ece3da4264>`_.
+  The source revision is ``6234396c6e5c2efb001e4e8506e681ece3da4264``;
+  the `repository <https://github.com/edxmorgan/namor>`_ provides its development history.
+
 .. toctree::
    :maxdepth: 2
    :caption: Guides
@@ -40,5 +50,6 @@ streams, and extension work.
 
    GitHub: uvms-simulator <https://github.com/edxmorgan/uvms-simulator>
    GitHub: uvms-simlab <https://github.com/edxmorgan/uvms-simlab>
+   Controller library: manuscript source <https://github.com/edxmorgan/namor/tree/6234396c6e5c2efb001e4e8506e681ece3da4264>
    GitHub: Floating-KinDyn-Graph <https://github.com/edxmorgan/Floating-KinDyn-Graph>
    GitHub: diff_uv <https://github.com/edxmorgan/diff_uv>
