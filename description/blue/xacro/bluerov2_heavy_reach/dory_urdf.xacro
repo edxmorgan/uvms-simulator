@@ -73,6 +73,25 @@
     <xacro:t200_urdf parent="${prefix}base_link" prefix="${prefix}" ccw="true" id="8">
       <origin rpy="0 0 0" xyz="-0.118 0.215 0.064" />
     </xacro:t200_urdf>
+    
+    <!-- Import lumen light macro -->
+    <xacro:include filename="$(find ros2_control_blue_reach_5)/blue/xacro/lumen_light/urdf.xacro" />
+
+    <xacro:lumen_light_urdf prefix="${prefix}" id="1" parent="${prefix}base_link">
+      <origin rpy="0 0 0" xyz="0.20 0.185 0.10265" />
+    </xacro:lumen_light_urdf>
+
+    <xacro:lumen_light_urdf prefix="${prefix}" id="2" parent="${prefix}base_link">
+      <origin rpy="0 0 0" xyz="0.20 -0.185 0.10265" />
+    </xacro:lumen_light_urdf>
+
+    <xacro:lumen_light_urdf prefix="${prefix}" id="3" parent="${prefix}base_link">
+      <origin rpy="0 0 0" xyz="0.21 0.185 -0.058" />
+    </xacro:lumen_light_urdf>
+
+    <xacro:lumen_light_urdf prefix="${prefix}" id="4" parent="${prefix}base_link">
+      <origin rpy="0 0 0" xyz="0.21 -0.185 -0.058" />
+    </xacro:lumen_light_urdf>
 
   </xacro:macro>
 </robot>

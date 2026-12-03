@@ -299,11 +299,49 @@ class SimCameraRendererNode(Node):
         self._add_open3d_water_surface()
 
     def _setup_pyvista_backend(self):
-        self.pyvista_plotter = pv.Plotter(off_screen=True, window_size=(self.width, self.height))
-        self.pyvista_plotter.set_background("#022032", top="#001018")
-        self.pyvista_plotter.enable_lightkit()
+        self.pyvista_plotter = pv.Plotter(off_screen=True, window_size=(self.width, self.height), lighting="none")
+        self.pyvista_plotter.set_background("#000000")
         self._load_pyvista_urdf_visual_meshes()
         self._add_pyvista_water_surface()
+
+        ######
+        # light_positions = [
+        #     (0.2, 0.185, 0.10265),
+        #     (0.2, -0.185, 0.10265),
+        #     (0.21, 0.185, -0.058),
+        #     (0.21, -0.185, -0.058),
+        # ]
+        self.rov_lights = []
+        light_frames = []
+
+        if self.robot_description:
+            root = ET.fromstring(self.robot_description)
+
+            for link in root.findall("link"):
+                frame = link.get("name", "")
+
+                for prefix in self.render_prefixes:
+                    stem = f"{prefix}lumen_light"
+                    light_id = frame[len(stem):] if frame.startswith(stem) else ""
+
+                    if light_id.isdigit():
+                        light_frames.append(frame)
+                        break
+
+        for frame in sorted(set(light_frames)):
+            light = pv.Light(
+                position=(0.0, 0.0, 0.0),
+                focal_point=(0.0, 0.0, 0.0),
+                color="#ffffff",
+                light_type="scene light",
+                positional=True,
+                cone_angle=67.5,
+                intensity=0.0,
+                exponent=5.0,
+            )
+            light.attenuation_values = (1.0, 0.1, 0.05)
+            self.pyvista_plotter.add_light(light)
+            self.rov_lights.append({"frame": frame, "light": light, "intensity": 10.0})
 
     def _create_passthrough_subscribers(self):
         for prefix in self.camera_prefixes:
@@ -453,7 +491,8 @@ class SimCameraRendererNode(Node):
             water,
             color="#2f9bbd",
             opacity=0.22,
-            ambient=0.65,
+            # ambient=0.65,
+            ambient=0.0,
             diffuse=0.25,
             specular=0.1,
         )
@@ -506,14 +545,18 @@ class SimCameraRendererNode(Node):
                 poly,
                 color="#c9b56d",
                 smooth_shading=True,
-                ambient=0.4,
-                diffuse=0.7,
-                specular=0.12,
+                # ambient=0.4,
+                # diffuse=0.7,
+                # specular=0.12,
+                ambient=0.0,
+                diffuse=0.25,
+                specular=0.1,
             )
             name = f"visual_{visual_index}_{frame}"
             visual_index += 1
             self.mesh_frames[name] = (frame, actor)
             loaded_triangles += poly.n_cells
+
         self.get_logger().info(
             f"Loaded PyVista scene meshes={visual_index} triangles={loaded_triangles}"
         )
@@ -687,6 +730,30 @@ class SimCameraRendererNode(Node):
         except TransformException:
             return None
 
+    def _update_rov_lights(self):
+        if self.renderer_backend != "pyvista":
+            return
+
+        local_forward = np.array([1.0, 0.0, 0.0])
+
+        for entry in self.rov_lights:
+            frame = entry["frame"]
+            light = entry["light"]
+            transform = self._lookup_matrix(frame)
+
+            if transform is None:
+                light.intensity = 0.0
+                continue
+
+            position = transform[:3, 3]
+            rotation = transform[:3, :3]
+            direction = rotation @ local_forward
+
+            light.position = tuple(position)
+            light.focal_point = tuple(position + direction)
+            light.intensity = entry["intensity"]
+
+
     def _update_scene_transforms(self):
         for name, frame_or_actor in self.mesh_frames.items():
             frame = frame_or_actor[0] if self.renderer_backend == "pyvista" else frame_or_actor
@@ -703,6 +770,8 @@ class SimCameraRendererNode(Node):
                 entry["actor"].user_matrix = entry["matrix"]
             else:
                 self.scene.set_geometry_transform(name, entry["matrix"])
+        self._update_rov_lights()
+
 
     def camera_info(self, prefix, stamp):
         msg = CameraInfo()
