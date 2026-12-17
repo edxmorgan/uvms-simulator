@@ -40,53 +40,123 @@ simulated robot prefix such as ``robot_1_``:
   dynamics parameters through ``sim_reset_coordinator``.
 - ``/robot_1_set_sim_manipulator_dynamics``: update only manipulator dynamics.
 - ``/robot_1_set_sim_vehicle_dynamics``: update only vehicle dynamics.
-- ``/robot_1_get_sim_uvms_dynamics``: read both active dynamics configurations.
-- ``/robot_1_get_sim_vehicle_dynamics``: read the vehicle configuration.
-- ``/robot_1_get_sim_manipulator_dynamics``: read the manipulator configuration.
 
-Readback uses ``GetSimDynamics``. Check ``success`` and each component's
-``*_valid`` flag before using its configuration. The combined service reads
-both components separately; it is not an atomic snapshot.
+``ResetSimUvms`` request fields:
 
-``ResetSimUvms`` selects the subsystems to reset, optional initial states, and
-optional dynamics parameters. Vehicle pose is NED ``[x,y,z,roll,pitch,yaw]``;
-twist and wrench are body-frame ``[u,v,w,p,q,r]`` and ``[Fx,Fy,Fz,Tx,Ty,Tz]``.
-Manipulator state follows joint order e, d, c, b, a.
+.. code-block:: text
 
-Inspect the installed request definition::
+   bool reset_manipulator
+   bool reset_vehicle
+   bool hold_commands
 
-   ros2 interface show ros2_control_blue_reach_5/srv/ResetSimUvms
+   bool use_manipulator_state
+   float64[5] manipulator_position
+   float64[5] manipulator_velocity
+
+   bool use_vehicle_state
+   float64[6] vehicle_pose    # [x, y, z, roll, pitch, yaw]
+   float64[6] vehicle_twist   # [u, v, w, p, q, r]
+   float64[6] vehicle_wrench  # [Fx, Fy, Fz, Tx, Ty, Tz]
+
+   bool use_coupled_dynamics
+   bool set_vehicle_dynamics
+   SimVehicleDynamics vehicle_dynamics
+   bool set_manipulator_dynamics
+   SimManipulatorDynamics manipulator_dynamics
 
 ``hold_commands`` keeps simulated manipulator and vehicle commands blocked
-after reset until the matching release service is called. By itself this does
-not freeze physics: gravity, buoyancy and other passive dynamics still act.
+after reset until the matching release service is called.
 
-Set ``pause_dynamics=true`` with ``hold_commands=true`` to freeze integration
-until release. State timestamps continue updating during the pause. Interactive
-simulation startup and menu resets use this pause; an accepted execution releases
-it. A pause without command hold is rejected.
-
-Use ``hold_commands=false`` to reset and continue immediately.
+Use ``hold_commands=true`` when you want to inspect the reset state before
+controllers drive again. Use ``hold_commands=false`` when a replay/profile
+manager should reset and then start immediately.
 
 ``use_coupled_dynamics`` tells the backend how to interpret the supplied
 vehicle and manipulator parameter sets. Use ``false`` for independent vehicle
 and manipulator subsystem parameters. Use ``true`` when the parameters belong
 to one coupled UVMS dynamics model.
 
-``SetSimDynamics`` selects vehicle and/or manipulator parameter updates.
-``GetSimDynamics`` reads the effective parameters back. Named profiles are
-covered in :doc:`replay_and_experiments`.
+``SetSimDynamics`` request fields:
 
-For field names and array sizes, inspect the installed definitions::
+.. code-block:: text
 
-   ros2 interface show ros2_control_blue_reach_5/srv/SetSimDynamics
-   ros2 interface show ros2_control_blue_reach_5/msg/SimVehicleDynamics
-   ros2 interface show ros2_control_blue_reach_5/msg/SimManipulatorDynamics
+   bool use_coupled_dynamics
+   bool set_vehicle_dynamics
+   SimVehicleDynamics vehicle
+   bool set_manipulator_dynamics
+   SimManipulatorDynamics manipulator
 
-Vehicle parameters cover inertia, restoring forces, drag, current and thruster
-allocation. The thrust matrix is row-major 6×8, with wrench rows and thruster
-columns. Manipulator parameters cover link inertia, friction, gravity, payload,
-transforms and artificial joint locks.
+The response reports ``success`` and ``message``.
+
+Named dynamics profiles are documented in :doc:`replay_and_experiments`.
+The ``Dynamics Profile`` RViz menu and command replay metadata use these
+messages to apply complete robot parameter sets.
+
+``SimVehicleDynamics`` contains the lumped vehicle model parameters used by
+the simulated vehicle backend:
+
+.. code-block:: text
+
+   float64 m_x_du
+   float64 m_y_dv
+   float64 m_z_dw
+   float64 mz_g_x_dq
+   float64 mz_g_y_dp
+   float64 mz_g_k_dv
+   float64 mz_g_m_du
+   float64 i_x_k_dp
+   float64 i_y_m_dq
+   float64 i_z_n_dr
+
+   float64 weight
+   float64 buoyancy
+   float64 x_g_weight_minus_x_b_buoyancy
+   float64 y_g_weight_minus_y_b_buoyancy
+   float64 z_g_weight_minus_z_b_buoyancy
+
+   float64 x_u
+   float64 y_v
+   float64 z_w
+   float64 k_p
+   float64 m_q
+   float64 n_r
+
+   float64 x_uu
+   float64 y_vv
+   float64 z_ww
+   float64 k_pp
+   float64 m_qq
+   float64 n_rr
+
+   float64[6] current_velocity
+   float64[48] thrust_configuration_matrix  # row-major 6x8, rows [Fx,Fy,Fz,Tx,Ty,Tz], columns thrusters 0..7
+
+``SimManipulatorDynamics`` contains the manipulator model parameters used by
+the simulated manipulator backend:
+
+.. code-block:: text
+
+   float64[4] link_masses
+   float64[12] link_first_moments
+   float64[24] link_inertias
+   float64[4] viscous_friction
+   float64[4] coulomb_friction
+   float64[4] static_friction
+   float64[4] stribeck_velocity
+   float64[3] gravity_vector
+   float64[3] payload_com
+   float64 payload_mass
+   float64[3] payload_inertia
+   float64[6] base_pose
+   float64[6] world_pose
+   float64[6] tip_offset_pose
+
+   float64 joint_lock_on_deadband
+   float64 joint_lock_off_deadband
+   float64 baumgarte_alpha
+   float64 endeffector_mass
+   float64 endeffector_damping
+   float64 endeffector_stiffness
 
 Simulated Camera Dynamics Service
 ---------------------------------
@@ -96,28 +166,62 @@ The simulator camera renderer exposes a typed camera profile service:
 - ``/sim_camera_renderer_node/set_sim_camera_dynamics``
   (``ros2_control_blue_reach_5/srv/SetSimCameraDynamics``)
 
-``SetSimCameraDynamics`` carries underwater-effect enable, haze, tint, blur,
-noise and vignette settings. Each value has a corresponding ``set_*`` flag.
-The same settings are runtime parameters on ``/sim_camera_renderer_node``;
-see :doc:`sensors_and_perception` for examples.
+``SetSimCameraDynamics`` carries ``SimCameraDynamics``:
+
+.. code-block:: text
+
+   bool set_underwater_effect
+   bool underwater_effect
+
+   bool set_underwater_haze
+   float64 underwater_haze
+
+   bool set_underwater_tint
+   float64 underwater_tint
+
+   bool set_underwater_blur
+   float64 underwater_blur
+
+   bool set_underwater_noise
+   float64 underwater_noise
+
+   bool set_underwater_vignette
+   float64 underwater_vignette
+
+Each ``set_*`` flag controls whether the corresponding value is applied. The
+same fields are also available as dynamic ROS parameters on
+``/sim_camera_renderer_node``. SimLab dynamics profiles use this service for
+camera-only and combined robot/camera profile updates.
 
 Dynamic Obstacle Services
 -------------------------
 
-Dynamic obstacles are owned by the SimLab source runtime. All edits use:
+Dynamic obstacles are owned by the simulator. The low-level simulator service
+sets the exact live obstacle snapshot:
 
-- ``/dynamic_obstacle_sim_node/edit_dynamic_obstacles``
-  (``simlab/srv/EditDynamicObstacles``)
+- ``/dynamic_obstacle_sim_node/set_dynamic_obstacles``
+  (``ros2_control_blue_reach_5/srv/SetDynamicObstacles``)
 
-The request selects ``get``, ``add``, ``update``, ``remove``, ``clear``,
-``replace``, or ``reset``, carries ``DynamicObstacleArray`` or IDs, and optionally
-checks the expected scene revision. Responses contain the completed result and
-authoritative scene. Creating an obstacle does not require a vehicle path.
+The request carries ``DynamicObstacleArray``:
 
-``DynamicObstacle`` carries an ID, pose, twist, visual and collision geometry,
-mesh resources, scales and color. Inspect the message with::
+.. code-block:: text
 
-   ros2 interface show ros2_control_blue_reach_5/msg/DynamicObstacle
+   std_msgs/Header header          # frame_id must match the simulator world frame
+   DynamicObstacle[] obstacles
+
+Each ``DynamicObstacle`` contains:
+
+.. code-block:: text
+
+   string id
+   geometry_msgs/Pose pose
+   geometry_msgs/Twist twist
+   uint8 collision_type
+   float64[] collision_dimensions
+   uint8 visual_type
+   float64[] visual_dimensions
+   string visual_mesh_resource
+   std_msgs/ColorRGBA color
 
 Supported geometry types are ``sphere``, ``box``, ``cylinder``, and ``mesh``
 through the message constants. Dimension conventions are:
@@ -125,8 +229,8 @@ through the message constants. Dimension conventions are:
 - Sphere: ``[radius]``.
 - Box: ``[x, y, z]``.
 - Cylinder: ``[radius, height]``.
-- Mesh: collision_mesh_resource and collision_mesh_scale define collision geometry;
-  visual_mesh_resource and visual_mesh_scale define rendering.
+- Mesh: use ``visual_mesh_resource`` for rendering and collision dimensions as
+  a simple proxy.
 
 Obstacle IDs must be unique within each update. Empty IDs are normalized to
 ``obstacle_N`` by index. Duplicate effective IDs are rejected before the
@@ -144,19 +248,32 @@ rate.
 SimLab Backend API
 ------------------
 
-RViz and scripts use the same backend operations. The main services are:
+Interactive mode exposes one backend API surface for RViz menus and non-RViz
+clients. RViz menu callbacks call the same backend methods used by the ROS
+services, so controller selection, planning, replay, grasper commands, dynamics
+profile selection, and waypoint actions follow one behavior path.
 
-- ``/backend/robot_command`` — ``simlab/srv/BackendRobotCommand``:
-  controllers, planning, replay, reset, grasper and recording.
-- ``/backend/world_command`` — ``simlab/srv/BackendWorldCommand``:
-  world profiles and dynamic replanning.
-- ``/backend/pose_command`` — ``simlab/srv/BackendPoseCommand``:
-  vehicle and end-effector targets.
-- ``/backend/waypoint_command`` — ``simlab/srv/BackendWaypointCommand``:
-  waypoint missions.
+The services live on the interactive controller node and use interfaces from
+``simlab``:
 
-World commands
-~~~~~~~~~~~~~~
+- ``/backend/robot_command``
+  (``simlab/srv/BackendRobotCommand``)
+- ``/backend/world_command``
+  (``simlab/srv/BackendWorldCommand``)
+- ``/backend/pose_command``
+  (``simlab/srv/BackendPoseCommand``)
+- ``/backend/waypoint_command``
+  (``simlab/srv/BackendWaypointCommand``)
+
+``BackendRobotCommand`` covers robot-scoped actions such as selecting the active
+robot, selecting a controller, selecting a planner, selecting a dynamics
+profile, starting or stopping command replay, commanding the grasper, and
+requesting Plan & Execute. Session recording is also exposed here so RViz and
+headless clients use the same backend path.
+
+``BackendWorldCommand`` covers world-level actions that are not robot-scoped.
+The backend service is a convenience layer for named profiles; the simulator
+service remains the source of truth for the live obstacle state.
 
 Request fields:
 
@@ -164,6 +281,7 @@ Request fields:
 
    string command
    string name
+   int32 robot_index          # zero-based robot index; used by path-aware helpers
 
    bool enabled              # used by set_dynamic_replanning
    float64 rate              # Hz; <= 0 keeps current value
@@ -172,18 +290,24 @@ Request fields:
    float64 safety_margin     # meters; <= 0 keeps current value
    float64 replan_hysteresis # meters; <= 0 keeps current value
 
+   float64 distance_ahead    # meters; used by spawn_path_obstacle
+   float64 radius            # meters; used by spawn_path_obstacle
 
 Supported ``BackendWorldCommand.command`` values:
 
 - ``set_world_profile``: load the world profile named by ``name`` from
   ``simlab/resource/world_profiles`` and forward it to
-  ``/dynamic_obstacle_sim_node/edit_dynamic_obstacles`` using ``replace``.
+  ``/dynamic_obstacle_sim_node/set_dynamic_obstacles``.
 - ``clear_dynamic_obstacles``: clear all simulator dynamic obstacles.
+- ``spawn_path_obstacle``: create one spherical obstacle on the active planned
+  path for ``robot_index``. ``distance_ahead`` places it along the remaining
+  path and ``radius`` sets the sphere radius. This is mainly for deterministic
+  replanning tests and frontend-created benchmark scenarios.
 - ``enable_dynamic_replanning``: enable the per-robot dynamic replanning
   supervisor. Optional numeric fields tune the monitor rate, cooldown,
   lookahead time, clearance margin, and hysteresis.
-- ``disable_dynamic_replanning``: disable the replanning supervisor timer;
-  collision checking retains its dynamic-obstacle subscription.
+- ``disable_dynamic_replanning``: disable dynamic replanning and release its
+  dynamic-obstacle subscription and timer.
 - ``set_dynamic_replanning``: set ``enabled`` and optionally tune numeric
   dynamic replanning parameters in one request.
 - ``dynamic_replanning_status``: return the current dynamic replanning state
@@ -194,12 +318,17 @@ Available world-profile examples include ``clear_world``,
 ``obstacle_crossing_sphere``, ``static_sphere_field``, and
 ``moving_box_corridor``.
 
-Dynamic replanning requests replacement paths without interrupting the current
-trajectory. Generated replacements are not collision-checked again before activation. It does
-not perform automatic collision holds or recovery. See the example below.
-
-Robot commands
-~~~~~~~~~~~~~~
+Dynamic replanning is event-triggered. Each robot has its own replanning
+supervisor, but the obstacle world is shared. The supervisor samples the
+remaining active path over ``lookahead_time`` and asks the selected planner for
+a replacement path when predicted clearance to a dynamic obstacle drops below
+``safety_margin``. Replanning is non-destructive: the active trajectory remains
+valid while the planner request is pending, and a failed replacement plan does
+not erase the current trajectory. The replan request passes a nominal vehicle
+speed so planners can time-index dynamic obstacle predictions while checking
+candidate states. Repeated replans against the same unchanged blocked path are
+suppressed by hysteresis; if an unresolved blocked path becomes imminent, the
+robot stops the mission and holds its current state.
 
 Request fields:
 
@@ -220,82 +349,26 @@ Supported ``BackendRobotCommand.command`` values:
 - ``set_control_space``: set control space named by ``name``.
 - ``set_dynamics_profile``: apply dynamics profile named by ``name``.
 - ``plan_execute``: run Plan & Execute.
-- ``stop_execution``: cancel execution and stop command output.
 - ``reset_simulation``: reset the selected simulated robot.
 - ``release_simulation``: release held commands after simulation reset and
   immediately hold the current vehicle pose with the selected feedback
   controller. This is the safe API default for headless/frontend clients.
 - ``release_simulation_raw``: release the low-level simulator hold without
   installing a feedback hold target. This is intended for debugging only.
-- ``hold_current_state`` or ``hold_current_vehicle_pose``: hold the current
-  estimated vehicle pose and arm state until an explicit new target.
+- ``hold_current_state`` or ``hold_current_vehicle_pose``: switch to feedback
+  control and hold the current measured vehicle pose and arm state.
 - ``release_and_hold``: install a feedback hold target and release the
   simulator if it is currently held.
 - ``replay_select_profile``: select CmdReplay profile named by ``name``.
 - ``replay_start``: reset and start CmdReplay. Requires CmdReplay and a
   selected replay profile.
 - ``replay_stop``: stop CmdReplay.
-- ``replay_status``: report execution ID, state, profile, pass count, timing
-  and pending reset status.
 - ``grasper``: use ``name: open`` or ``name: close``.
-- ``set_ik_align_vehicle_heading``: enable or disable heading alignment with
-  the selected IK task axis using
-  ``name: on`` or ``name: off``. Applies to the next task-space plan;
-  ``get_state`` reports ``ik_align_vehicle_heading``.
 - ``set_ik_tool_axis``: set the task-space tool axis from ``vector3``.
 - ``set_ik_base_align_weight``: set the IK base-alignment weight from
   ``scalar``.
 - ``start_mcap_recording``: start the MCAP recorder.
-- ``start_synchronized_recording``: start MCAP with an RViz video in the same
-  session folder. ``start_video_recording`` selects the same mode.
-- ``save_rviz_picture``: capture a PNG with its short MCAP context session.
-- ``stop_recording``: stop and finalize the current recording session, including
-  video when enabled. ``stop_mcap_recording`` calls the same session stop.
-
-Recording automation
-~~~~~~~~~~~~~~~~~~~~
-
-Scripts use ``/backend/robot_command`` and the same recording coordinator as the
-RViz menu. Recording commands apply to the recording session rather than to an
-individual robot; the bag records its configured topics.
-
-.. code-block:: bash
-
-   # Start MCAP data recording.
-   ros2 service call /backend/robot_command simlab/srv/BackendRobotCommand \
-     "{command: start_mcap_recording}"
-
-   # Alternatively, start MCAP together with RViz video.
-   ros2 service call /backend/robot_command simlab/srv/BackendRobotCommand \
-     "{command: start_synchronized_recording}"
-
-   # Check the authoritative backend session state.
-   ros2 service call /backend/robot_command simlab/srv/BackendRobotCommand \
-     "{robot_index: 0, command: get_state}"
-
-   # Finalize the current session.
-   ros2 service call /backend/robot_command simlab/srv/BackendRobotCommand \
-     "{command: stop_recording}"
-
-The response's ``success`` acknowledges request admission, not asynchronous
-completion. Parse the JSON returned by ``get_state`` and inspect
-``recording_session``: ``state``, ``mode``, ``session_id``, ``session_directory``,
-``bag_dir``, ``video_path``, ``stop_requested``, and ``error``. Wait for
-``state=recording`` before beginning the experiment; after stopping, wait for
-``state=idle`` and check ``error``. ``mode=mcap`` records data, while ``mode=both``
-also captures video. An active session rejects another start.
-
-For a conditional stop, pass the ``session_id`` obtained from ``get_state`` in
-``BackendRobotCommand.name``. A different ID rejects the stop without affecting
-the current session. An empty name stops the current session, as the menu does.
-
-The lower-level ``/bag_recorder_node/session`` service
-(``simlab/srv/RecordingSession``) is the coordinator's owner-checked writer
-protocol. Backend automation uses the commands above so lifecycle, video,
-timestamp transfer and cleanup remain coordinated by one owner.
-
-Pose and waypoint commands
-~~~~~~~~~~~~~~~~~~~~~~~~~~
+- ``stop_mcap_recording``: stop the active MCAP recording.
 
 ``BackendPoseCommand`` carries a ``geometry_msgs/Pose`` for target updates and
 waypoint creation.
@@ -324,7 +397,9 @@ Supported ``BackendWaypointCommand.command`` values:
 - ``delete``: delete ``waypoint_index``.
 - ``clear``: clear all waypoints for the robot.
 - ``stop``: stop the active waypoint mission.
-- ``execute``: execute the waypoint mission.
+- ``execute``: execute the waypoint mission. If the robot is still held after a
+  reset, the backend installs a feedback hold target, releases the simulator,
+  and dispatches the waypoint mission from the release callback.
 
 Examples:
 
@@ -358,91 +433,19 @@ Examples:
      simlab/srv/BackendRobotCommand \
      "{robot_index: 0, command: start_mcap_recording}"
 
-An accepted service request may start asynchronous work. Use planner results,
-replay status or scene status to determine completion.
+These backend services are SimLab interfaces. Simulator-owned services remain
+in ``ros2_control_blue_reach_5`` and cover reset, release, dynamics
+parameters, simulated camera configuration, dynamic obstacles, and
+``ros2_control`` hardware plugins.
 
-Robot commands address ``robot_index`` without changing GUI selection. Only
-``select_robot`` changes selection. Each robot owns its targets; the GUI renders
-the same backend state. Pose inputs must be finite with a nonzero quaternion.
-``get_state`` returns JSON in ``message`` with the addressed robot's current
-selections, available options, targets and stored waypoints. It is read-only.
+Path-obstacle test flow
+~~~~~~~~~~~~~~~~~~~~~~~
 
-Motion execution
-~~~~~~~~~~~~~~~~
-
-Use ``/backend/execute_motion`` (``simlab/action/ExecuteMotion``) when the caller
-needs execution feedback, cancellation and a terminal arrival result::
-
-   ros2 action send_goal /backend/execute_motion simlab/action/ExecuteMotion \
-     "{robot_index: 0, command: plan_execute, timeout_sec: 120.0}" --feedback
-
-The action executes the robot's stored targets through the same backend as the
-menu. ``command: waypoints`` executes its stored vehicle waypoint mission.
-Success requires an accepted reference and measured arrival; planner success
-alone is insufficient. Cancellation and timeout stop the owned motion. A newer
-robot command supersedes the action without stopping the newer request.
-
-The recorder publishes its authoritative recording flag, bag directory and error
-as JSON on the durable ``/bag_recorder_node/status`` topic. Both direct recorder
-services and backend/menu recording commands update this same state.
-
-Replay execution identity
-~~~~~~~~~~~~~~~~~~~~~~~~~
-
-``replay_start`` returns an execution ID; ``replay_status`` reports progress.
-For a conditional stop, pass that ID in ``BackendRobotCommand.name`` with
-``replay_stop``. An empty name stops the current execution. After stopping during
-a reset, wait for ``reset_pending=false`` before starting again.
-
-Controller model configuration
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-``/backend/controller_configuration`` uses
-``simlab/srv/ControllerConfiguration``:
-
-.. code-block:: text
-
-   int32 robot_index
-   string controller_name
-   string operation          # get, set_model, or set_gains
-   string model_profile      # named profile or absolute JSON path, set_model only
-   string gains_json         # JSON object, set_gains only
-   ---
-   bool success
-   string message
-   string configuration_json
-
-``set_model`` configures the controller's estimated model, not the simulator
-plant. It preserves gains, controller equations and internal actuator bounds.
-It is allowed only for simulated robots that are inactive or command-held,
-outside replay preparation/execution and outstanding replay resets. It does not
-reset controller memory. ``get`` is read-only and remains available during execution.
-
-``set_gains`` accepts controller-specific arrays in ``gains_json``. PID/InvDyn
-use ``kp``, ``ki``, ``kd`` and their ``arm_`` equivalents. SMC uses ``vehicle_``
-or ``arm_`` followed by ``surface``, ``damping``, ``switching`` or ``boundary``.
-Changes require an inactive or reset-held simulation with replay stopped and
-reset controller memory. ``get`` returns the effective configuration.
-
-Unsupported controller/model combinations are rejected. ``configuration_json``
-reports the implementation, profile hash and effective parameters. Compare these
-values independently of the plant configuration returned by ``GetSimDynamics``.
-
-.. code-block:: shell
-
-   ros2 service call /backend/controller_configuration simlab/srv/ControllerConfiguration \
-     "{robot_index: 0, controller_name: PID, operation: set_model, model_profile: dory_alpha}"
-
-
-Obstacle/replanning test flow
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-For a dynamic-obstacle/replanning check, start an interactive launch and author
-obstacles through ``/dynamic_obstacle_sim_node/edit_dynamic_obstacles`` (or its
-source-owned RViz editor). Supply explicit poses and geometry; the source does
-not require an active vehicle path. Read back the accepted scene and revision.
-Then create a vehicle target or waypoint mission and enable replanning through
-the separate backend world command interface.
+For a deterministic dynamic-obstacle/replanning check, start an interactive
+launch, create a long vehicle target or waypoint mission, then place one or
+more path obstacles through ``/backend/world_command``. The obstacle is placed
+on the selected robot's active path, so the same command can be used from RViz,
+scripts, or frontend clients.
 
 .. code-block:: shell
 
@@ -453,50 +456,58 @@ the separate backend world command interface.
      "{command: set_dynamic_replanning, enabled: true, rate: 5.0, cooldown: 0.5, lookahead_time: 8.0, safety_margin: 0.6, replan_hysteresis: 0.05}"
 
    ros2 service call /backend/world_command simlab/srv/BackendWorldCommand \
+     "{command: spawn_path_obstacle, name: blocker_1, robot_index: 0, distance_ahead: 4.0, radius: 0.75}"
+
+   ros2 service call /backend/world_command simlab/srv/BackendWorldCommand \
      "{command: dynamic_replanning_status}"
 
-Accepted obstacles appear in RViz and enter the shared collision world.
-The selected planner searches for a collision-free replacement path. The
-compiled vehicle reference is checked again over its actual timed curve,
-including braking excursions, before admission. Cooldown and hysteresis
-limit repeated planning requests. A rejected replacement leaves the previous
-reference active; no automatic collision hold or retreat is performed.
-
+Expected behavior is that the obstacle appears in RViz, the active path is
+checked against the updated obstacle set, the selected planner searches for a
+replacement path, and the selected trajectory generator starts a replacement
+trajectory if planning succeeds. A failed replacement plan leaves the current
+trajectory intact until the conflict becomes imminent, at which point the
+mission is stopped and the robot holds state.
 
 Planner Action
 --------------
 
-The ``/planner`` action uses ``simlab/action/PlanVehicle``::
+The planner action server is ``/planner`` and uses
+``simlab/action/PlanVehicle``.
 
-   ros2 interface show simlab/action/PlanVehicle
+Goal:
 
-Supply world-frame start/goal positions, quaternions in wxyz order, planner name,
-time limit and collision radius. ``dynamic_obstacle_prediction_speed > 0`` enables
-time-indexed obstacle predictions; otherwise collision checks use the snapshot.
-The time limit must be finite, positive and no greater than the server's
-``max_planning_time`` (default one second). Cancellation interrupts the search
-and discards its result.
+.. code-block:: text
 
-Results contain success, path positions/orientations, waypoint count and length.
-Feedback reports the planning stage. Built-in planners are ``Bitstar``,
-``RRTstar`` and ``RRTConnect``. SimLab validates the result before trajectory
-execution; planner success alone does not mean the robot has started moving.
+   float64[] start_xyz
+   float64[] start_quat_wxyz
+   float64[] goal_xyz
+   float64[] goal_quat_wxyz
+   string planner_name
+   float64 time_limit
+   float64 robot_collision_radius
 
-The same launch-owned server exposes explicit preparation/solver actions:
+Result:
 
-- ``/planner/endpoint_ik`` uses ``simlab/action/SolveEndpointIK``.
-- ``/planner/vehicle_trajectory`` uses ``simlab/action/PrepareVehicleTrajectory``.
-- ``/planner/whole_body`` uses ``simlab/action/PlanWholeBody``.
+.. code-block:: text
 
-These actions are advertised after static FCL/native/solver assets are ready.
-Their request/result payloads use validated schemas and carry robot identity,
-scene revision and a finite time limit. Live TF and measured state are captured
-per request; admission rechecks them before execution. Scene commit swaps the
-planner world through the held-scene protocol. Robot does not spawn a private
-planning process. Stage feedback, cooperative cancellation and deadline checks
-cover bounded native operations; a late or canceled result cannot replace the
-previous reference. ``get_state.task_planner_ready`` reports API availability
-without a manual geometry-preparation or reselect workflow.
+   bool success
+   bool is_success
+   float64[] xyz
+   float64[] quat_wxyz
+   int32 count
+   float64 path_length_cost
+   float64 geom_length
+   string message
+
+Feedback:
+
+.. code-block:: text
+
+   string stage
+
+Supported planner names include ``Bitstar``, ``RRTstar``, and ``RRTConnect``. The interactive
+controller wraps this action through ``PlannerActionClient`` and converts the
+result into vehicle trajectory-generator execution.
 
 State Topic
 -----------
@@ -517,31 +528,19 @@ Inspect the live state stream with:
 
    ros2 topic echo /dynamic_joint_states
 
-Simulation and estimator state
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-The arm and vehicle GPIOs publish ``sim_generation``, ``sim_step`` and
-``sim_period``. Reset starts a new generation; only completed integration
-advances the step. Applied effort describes the transition into the reported
-state, excluding external loads and constraint reactions.
-
-``estimated_disturbance.*`` contains external torque (arm) or body-FRD wrench
-(vehicle), with variance and full covariance fields. Check ``estimator_valid``
-and freshness before use. For the arm, also check
-``estimator_disturbance_observable.e/d/c/b``: locked or constrained joints do not
-provide independently observable external torque. Numerical validity alone is
-not observability. The gripper has no disturbance estimate.
-
-Use estimated states for feedback and physical states for evaluation. Both are
-recorded. Sensor settings are in :doc:`sensors_and_perception`.
-
 Controller Performance Topic
 ----------------------------
 
+Each robot publishes a normalized controller-performance stream:
 
-``/<prefix>/performance/controller`` (``simlab/msg/ControllerPerformance``)
-compares feedback with the active trajectory or replay reference. Combined
-tracking metrics are inactive during command-only or zero-command playback.
+- ``/<prefix>/performance/controller``
+  (``simlab/msg/ControllerPerformance``)
+
+The topic is updated from the same command-publish loop that sends vehicle and
+manipulator commands. It compares the measured robot state against the active
+trajectory/reference commands. During vehicle planning, those references are
+the active trajectory-generator samples. During replay in reference-tracking mode, they
+come from the replay profile desired-state columns.
 
 The raw vehicle path errors are:
 
@@ -607,38 +606,11 @@ Inspect one robot's live metric stream with:
 
    ros2 topic echo /robot_1_/performance/controller
 
-One active model for controllers and estimators
------------------------------------------------
+Related Guides
+--------------
 
-At launch, the model registry shares the bundled nominal profile across
-controllers, whole-body planning, and native observers.
-
-The controller configuration service's ``set_model`` operation can select a
-nominal profile for an inactive or held simulated robot. The registry stages
-changes with both native components, waits for control-cycle acknowledgement,
-and restores the prior model if an update fails. PID gains and actuator limits
-are configured separately.
-
-Profile selection applies to the current session. The disturbance EKF is
-opt-in for fully simulated launches. Physical feedback uses kinematic Kalman.
-
-The committed snapshot is published on ``/active_model/<robot prefix>``.
-The registry uses ``/<prefix>set_vehicle_model`` and
-``/<prefix>set_arm_model`` with ``ros2_control_blue_reach_5/srv/SetActiveModel``
-to synchronize the consumers.
-
-Disturbance interfaces
-----------------------
-
-Each simulated robot exposes:
-
-- ``/<prefix>/disturbance/run``: ``simlab/action/RunDisturbance``.
-- ``/<prefix>/disturbance/stop``: ``std_srvs/srv/Trigger``.
-- ``/<prefix>/disturbance/status``: accepted configuration and run status.
-- ``/<prefix>/disturbance/command``: simulation load transport.
-- ``/<prefix>/disturbance/{vehicle,arm}/state``: applied loads and plant-step times.
-- ``/<prefix>/disturbance/task_wrench`` and ``task_estimate``: requested and
-  estimated tool wrench.
-
-Use the action client in :doc:`replay_and_experiments`. Receivers enforce one
-session owner and expire unrenewed commands after one second. Overlapping runs are rejected.
+- Use :doc:`controls_and_menus` for RViz menu, joystick, and task behavior.
+- Use :doc:`replay_and_experiments` for command replay profiles and replay
+  logging.
+- Use :doc:`sensors_and_perception` for sensor topics, camera launch options,
+  and perception-facing camera streams.

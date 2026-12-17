@@ -6,46 +6,31 @@ UVMS Project Documentation
    :align: center
    :width: 100%
 
-Start with :doc:`installation` and :doc:`userdoc` to run a simulation.
-:doc:`simlab_overview` explains how the simulator, SimLab and model sources fit
-together.
+This documentation covers the underwater vehicle-manipulator simulator and the
+SimLab runtime utilities as one ROS 2 UVMS stack. The stack combines simulator
+hardware interfaces, robot descriptions, controllers, planners, replay tools,
+sensors, perception-facing camera streams, logging, and hardware-in-the-loop
+procedures.
 
-Source code
------------
-
-* Evaluation framework: `UVMS simulator <https://github.com/edxmorgan/uvms-simulator>`_
-  and `SimLab <https://github.com/edxmorgan/uvms-simlab>`_.
-* Controller library: `source revision used by the manuscript
-  <https://github.com/edxmorgan/namor/tree/6234396c6e5c2efb001e4e8506e681ece3da4264>`_.
-  The source revision is ``6234396c6e5c2efb001e4e8506e681ece3da4264``;
-  the `repository <https://github.com/edxmorgan/namor>`_ provides its development history.
+Start with :doc:`simlab_overview` for the project map, then
+:doc:`installation` and :doc:`userdoc` for setup and first launch. The middle
+guides describe runtime operation. The final guides cover sensors, perception
+streams, and extension work.
 
 .. toctree::
-   :maxdepth: 1
-   :caption: Getting Started
+   :maxdepth: 2
+   :caption: Guides
 
    simlab_overview
    installation
    userdoc
    hil_setup
-
-.. toctree::
-   :maxdepth: 1
-   :caption: Operation
-
-   controls_and_menus
-   environment_scenes
-   sensors_and_perception
-   replay_and_experiments
-
-.. toctree::
-   :maxdepth: 1
-   :caption: Reference and Development
-
    services_and_interfaces
-   developer_guide
-   arm_ekf
+   controls_and_menus
+   replay_and_experiments
    rl_training
+   sensors_and_perception
+   developer_guide
    license
 
 .. toctree::
@@ -54,6 +39,5 @@ Source code
 
    GitHub: uvms-simulator <https://github.com/edxmorgan/uvms-simulator>
    GitHub: uvms-simlab <https://github.com/edxmorgan/uvms-simlab>
-   Controller library: manuscript source <https://github.com/edxmorgan/namor/tree/6234396c6e5c2efb001e4e8506e681ece3da4264>
    GitHub: Floating-KinDyn-Graph <https://github.com/edxmorgan/Floating-KinDyn-Graph>
    GitHub: diff_uv <https://github.com/edxmorgan/diff_uv>
