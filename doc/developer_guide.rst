@@ -616,9 +616,11 @@ one-line forwarding, source-text absence, and behavior already covered by a
 stronger test. Randomized numerical checks complement explicit edge cases and
 independent solver comparisons; they do not replace them.
 
-Build both packages, then test with the generated ROS interfaces available::
+Keep the two repositories below 150 collected Python cases, including
+parametrized cases. Build both packages before testing against the generated
+ROS interfaces::
 
    source install/setup.bash
-   python3 -m pytest src/uvms-simlab/test -q
-   colcon test --packages-select ros2_control_blue_reach_5
+   python3 -m pytest -q src/uvms-simlab/test src/uvms-simulator/test
+   colcon test --packages-select ros2_control_blue_reach_5 --ctest-args -L gtest
    colcon test-result --verbose

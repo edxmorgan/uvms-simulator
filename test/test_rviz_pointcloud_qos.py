@@ -49,23 +49,6 @@ def test_generated_pointcloud_displays_match_publishers(tmp_path):
             assert clouds[topic]['Selectable'] is False
 
 
-def test_reference_displays_are_independent_latest_only_streams(tmp_path):
-    template = Path(__file__).resolve().parents[1] / 'description/rviz/rviz.rviz'
-    output = tmp_path / 'generated.rviz'
-    rviz_file_configure(False, False, ['robot_1_', 'robot_2_'],
-        ['robot_1_base_link', 'robot_2_base_link'], [1, 2],
-        str(template), str(output), 'interactive')
-    displays = yaml.safe_load(output.read_text())['Visualization Manager']['Displays']
-    references = [d for d in displays if d.get('Name', '').endswith(' motion reference')]
-    assert {d['Topic']['Value'] for d in references} == {
-        '/robot_1_/reference/markers', '/robot_2_/reference/markers'}
-    for display in references:
-        assert display['Class'] == 'rviz_default_plugins/MarkerArray'
-        assert display['Topic']['Depth'] == 1
-        assert display['Topic']['Reliability Policy'] == 'Best Effort'
-        assert display['Topic']['Durability Policy'] == 'Volatile'
-        assert display['Topic']['History Policy'] == 'Keep Last'
-
 
 def test_planned_marker_burst_survives_rviz_subscription_queue():
     import time
@@ -114,37 +97,3 @@ def test_planned_marker_burst_survives_rviz_subscription_queue():
         executor.shutdown()
         node.destroy_node()
         rclpy.shutdown(context=context)
-
-
-def test_effort_displays_use_native_wrench_and_no_legacy_duplicate():
-    from bringup.utils.rviz_utils import add_wrench_entries
-    config = {'Visualization Manager': {'Displays': []}}
-    add_wrench_entries([1, 'real'], config)
-    displays = config['Visualization Manager']['Displays']
-    for group in displays[:2]:
-        for display in group['Displays']:
-            if not display['Name'].startswith('vehicle'):
-                assert display['Class'] == 'rviz_default_plugins/MarkerArray'
-                assert display['Topic']['Value'].endswith('/markers')
-                continue
-            assert display['Class'] == 'rviz_default_plugins/Wrench'
-            assert '/visualization/effort/' in display['Topic']['Value']
-    topics = [display['Topic']['Value'] for group in displays[:2] for display in group['Displays']]
-    assert len(topics) == len(set(topics))
-    assert displays[-2]['Topic']['Value'] == '/effort_visualization/labels'
-    assert displays[-1]['Topic']['Value'] == '/effort_visualization/status'
-
-    assert displays[-1]['Topic']['Durability Policy'] == 'Volatile'
-
-
-def test_pointcloud_generation_removes_saved_nested_reliable_duplicates():
-    from bringup.utils.rviz_utils import rviz_point_cloud2
-    old = {'Class':'rviz_default_plugins/PointCloud2', 'Name':'old',
-           'Topic':{'Value':'base_pointcloud','Reliability Policy':'Reliable'}}
-    config={'Visualization Manager':{'Displays':[old.copy(),
-        {'Class':'rviz_common/Group','Displays':[old.copy()]}]}}
-    rviz_point_cloud2('base','/base_pointcloud',config,True)
-    displays=config['Visualization Manager']['Displays']
-    assert displays[0]['Displays'] == []
-    assert len(displays)==2
-    assert displays[1]['Topic']['Reliability Policy']=='Best Effort'

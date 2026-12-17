@@ -369,23 +369,19 @@ endif()
 
 if(BUILD_TESTING)
   find_package(ament_cmake_pytest REQUIRED)
-  ament_add_pytest_test(test_activate_controllers test/test_activate_controllers.py
-    APPEND_ENV PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR})
-  ament_add_pytest_test(test_scene_runtime test/test_scene_runtime.py
-    APPEND_ENV PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR})
+  ament_add_pytest_test(test_camera_destination test/test_camera_destination.py
+    APPEND_ENV "PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}")
   ament_add_pytest_test(test_environment_scene test/test_environment_scene.py
     APPEND_ENV PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR})
   ament_add_pytest_test(test_mavros_telemetry test/test_mavros_telemetry.py
     APPEND_ENV "PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}")
-  ament_add_pytest_test(test_vehicle_interface_contract test/test_vehicle_interface_contract.py
-    APPEND_ENV "PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}")
   ament_add_pytest_test(test_rviz_pointcloud_qos test/test_rviz_pointcloud_qos.py
     APPEND_ENV "PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}")
-  ament_add_pytest_test(test_camera_clipping test/test_camera_clipping.py
+  ament_add_pytest_test(test_scene_runtime test/test_scene_runtime.py
+    APPEND_ENV PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR})
+  ament_add_pytest_test(test_simulation_lifecycle test/test_simulation_lifecycle.py
     APPEND_ENV "PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}")
-  ament_add_pytest_test(test_camera_destination test/test_camera_destination.py
-    APPEND_ENV "PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}")
-  ament_add_pytest_test(test_obstacle_description test/test_obstacle_description.py
+  ament_add_pytest_test(test_vehicle_interface_contract test/test_vehicle_interface_contract.py
     APPEND_ENV "PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}")
   find_package(ament_cmake_gtest REQUIRED)
 

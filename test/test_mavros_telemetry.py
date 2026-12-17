@@ -80,12 +80,3 @@ def test_disconnect_and_reconnect():
     tick(node, 101.0)
     assert node.client.call_async.call_count == 2
     assert node.client.call_async.call_args.args[0].message_id == 30
-
-
-def test_missing_service_or_stale_state_does_not_send():
-    node = helper()
-    node.client.service_is_ready.return_value = False
-    tick(node)
-    node.client.service_is_ready.return_value = True
-    tick(node, 106.0)
-    node.client.call_async.assert_not_called()

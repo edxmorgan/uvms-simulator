@@ -2,7 +2,7 @@ repositories:
   uvms-simlab:
     type: git
     url: https://github.com/edxmorgan/uvms-simlab
-    version: 122de88159d37f773a6d6be4efa6c102dc6f4b00
+    version: 669f8cb9cedefbdb79b62fe3be58f32ba59b3832
 
   # mocap4ros2_optitrack:
   #   type: git

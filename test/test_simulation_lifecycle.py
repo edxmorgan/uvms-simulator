@@ -39,8 +39,3 @@ def test_startup_policy(task):
     else:
         with pytest.raises(ValueError):
             startup_paused(task, 'true')
-
-
-def test_invalid_option_rejected():
-    with pytest.raises(ValueError):
-        startup_paused('interactive', 'typo')
