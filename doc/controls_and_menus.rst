@@ -59,7 +59,12 @@ Whole-Body Planning
 3. Select ``Robot Control > Control Space > task_space``, then
    ``Task Planner > WholeBodyRRTConnect``.
 4. Move the end-effector target marker to the desired pose.
-5. Select ``Plan & Execute`` from the target marker menu. Use
+5. To adjust inverse kinematics for the next plan, open
+   ``Robot Control > IK Settings``. Select ``x-axis align``, ``y-axis align``, or
+   ``z-axis align`` to choose the tool alignment axis. Enable
+   ``Align heading`` to use that task axis for vehicle heading alignment.
+   Enable ``align arm with base`` to favor arm alignment with the vehicle base.
+6. Select ``Plan & Execute`` from the target marker menu. Use
    ``Stop Execution`` to stop the movement.
 
 Scenes and Obstacles
