@@ -115,18 +115,6 @@ namespace blue::dynamics
     double vy;
     double vz;
 
-    static long long timestamp_from_json(const nlohmann::json &value)
-    {
-      if (!value.is_number_integer() ||
-          (value.is_number_unsigned() && value.get<unsigned long long>() >
-           static_cast<unsigned long long>(std::numeric_limits<long long>::max())))
-        throw std::invalid_argument("DVL timestamps must be nonnegative signed-64-bit integers");
-      const auto timestamp = value.get<long long>();
-      if (timestamp < 0)
-        throw std::invalid_argument("DVL timestamps must be nonnegative");
-      return timestamp;
-    }
-
     // Method to deserialize from JSON
     static DVLVelocityMessage from_json(const nlohmann::json &j)
     {
@@ -137,8 +125,8 @@ namespace blue::dynamics
       msg.format = j.at("format").get<std::string>();
       msg.status = j.at("status").get<int>();
       msg.time = j.at("time").get<double>();
-      msg.time_of_transmission = timestamp_from_json(j.at("time_of_transmission"));
-      msg.time_of_validity = timestamp_from_json(j.at("time_of_validity"));
+      msg.time_of_transmission = j.at("time_of_transmission").get<long long>();
+      msg.time_of_validity = j.at("time_of_validity").get<long long>();
 
       // Deserialize transducers
       for (const auto &trans_j : j.at("transducers"))
@@ -151,12 +139,6 @@ namespace blue::dynamics
       msg.vx = j.at("vx").get<double>();
       msg.vy = j.at("vy").get<double>();
       msg.vz = j.at("vz").get<double>();
-      if (!std::isfinite(msg.vx) || !std::isfinite(msg.vy) || !std::isfinite(msg.vz) ||
-          !std::isfinite(msg.altitude) || !std::isfinite(msg.fom) || !std::isfinite(msg.time))
-        throw std::invalid_argument("DVL velocity sample contains nonfinite values");
-      // Invalid/bottom-lock-lost reports may legitimately have zero covariance.
-      if (msg.velocity_valid && !msg.covariance.valid_velocity_covariance())
-        throw std::invalid_argument("DVL velocity covariance must be finite symmetric positive definite");
       return msg;
     }
   };
@@ -264,11 +246,11 @@ namespace blue::dynamics
 
     struct Pose_vel
     {
-      double position_x, position_y, position_z;
-      double roll, pitch, yaw;
-      double orientation_w, orientation_x, orientation_y, orientation_z;
-      double u, v, w, p, q, r;
-      double du, dv, dw, dp, dq, dr;
+      double position_x=0., position_y=0., position_z=0.;
+      double roll=0., pitch=0., yaw=0.;
+      double orientation_w=1., orientation_x=0., orientation_y=0., orientation_z=0.;
+      double u=0., v=0., w=0., p=0., q=0., r=0.;
+      double du=0., dv=0., dw=0., dp=0., dq=0., dr=0.;
       double Fx = 0;
       double Fy = 0;
       double Fz = 0;

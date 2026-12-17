@@ -360,3 +360,57 @@ TEST(ArmIdentification, CollectionReportsActualPerAxisRowsAndResets) {
   id.reset();
   EXPECT_EQ(id.result().rows_by_axis, (std::array<int, 5>{}));
 }
+
+TEST(ArmIdentification, SingleMovingAxisCanInvalidateRetainedModel) {
+  Config config;
+  config.horizon = 240;
+  config.validation_seconds = 2.;
+  Identifier id(config);
+  auto theta = parameters(default_manipulator_dynamics());
+  std::mt19937 rng(81);
+  std::uniform_real_distribution<double> u(-1, 1);
+  bool accepted = false, rejected = false, invalidated = false;
+  for (int i = 0; i < 400; ++i) {
+    Sample s;
+    Eigen::Vector4d acc;
+    for (int j = 0; j < 4; ++j) {
+      s.position[j] = u(rng);
+      s.velocity[j] = u(rng);
+      acc[j] = u(rng);
+    }
+    auto a = regressor(s, acc);
+    Eigen::Vector4d torque = a * theta;
+    std::vector<Row> rows;
+    for (int j = 0; j < 4; ++j) {
+      Row r;
+      r.axis = j;
+      r.start = i * .1;
+      r.end = r.start + .05;
+      r.design = a.row(j);
+      r.torque = torque[j] + (i > 160 ? 2 * u(rng) : 0);
+      if(i > 160 && j != 0) continue;
+      rows.push_back(r);
+    }
+    id.observe(rows);
+    accepted |= id.result().valid;
+    rejected |= id.result().valid && id.result().validation_error > 1;
+    invalidated |= accepted && !id.result().valid;
+  }
+  EXPECT_TRUE(accepted);
+  // Partial coverage can contradict, but cannot approve a replacement.
+  EXPECT_TRUE(invalidated);
+}
+
+TEST(ArmIdentification, ObservableDataCanValidateBeforeHistoryIsFull) {
+  Config c;c.horizon=100000;
+  Identifier identifier(c);
+  const auto rows=trajectory(85,1e-4,85,false);
+  for(size_t i=0;i<rows.size();) {
+    std::vector<Row> block;const auto time=rows[i].end;
+    while(i<rows.size() && rows[i].end==time)block.push_back(rows[i++]);
+    identifier.observe(block);
+  }
+  EXPECT_LT(identifier.result().rows,c.horizon);
+  EXPECT_EQ(identifier.result().rank,identifier.result().dimensions);
+  EXPECT_TRUE(identifier.result().valid) << identifier.result().detail;
+}

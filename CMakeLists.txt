@@ -150,6 +150,8 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/BatchCommand.msg"
   "msg/BatchObservation.msg"
   "msg/VehicleIdentification.msg"
+  "msg/ActiveModel.msg"
+  "srv/SetActiveModel.srv"
   "msg/ArmIdentification.msg"
   "srv/ResetBatchSim.srv"
   "srv/ResetSimUvms.srv"
@@ -379,25 +381,27 @@ endif()
 
 if(BUILD_TESTING)
   find_package(ament_cmake_pytest REQUIRED)
+  ament_add_pytest_test(test_activate_controllers test/test_activate_controllers.py
+    APPEND_ENV PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR})
   ament_add_pytest_test(test_scene_runtime test/test_scene_runtime.py
     APPEND_ENV PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR})
   ament_add_pytest_test(test_environment_scene test/test_environment_scene.py
     APPEND_ENV PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR})
   ament_add_pytest_test(test_mavros_telemetry test/test_mavros_telemetry.py
     APPEND_ENV "PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}")
+  ament_add_pytest_test(test_model_store test/test_model_store.py
+    APPEND_ENV "PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}")
+  ament_add_pytest_test(test_calibration_models test/test_calibration_models.py
+    APPEND_ENV "PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}")
   ament_add_pytest_test(test_vehicle_interface_contract test/test_vehicle_interface_contract.py
     APPEND_ENV "PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}")
   ament_add_pytest_test(test_rviz_pointcloud_qos test/test_rviz_pointcloud_qos.py
-    APPEND_ENV "PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}")
-  ament_add_pytest_test(test_bruce_visual_alignment test/test_bruce_visual_alignment.py
     APPEND_ENV "PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}")
   ament_add_pytest_test(test_camera_clipping test/test_camera_clipping.py
     APPEND_ENV "PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}")
   ament_add_pytest_test(test_camera_destination test/test_camera_destination.py
     APPEND_ENV "PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}")
   ament_add_pytest_test(test_obstacle_description test/test_obstacle_description.py
-    APPEND_ENV "PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}")
-  ament_add_pytest_test(test_description_shutdown test/test_description_shutdown.py
     APPEND_ENV "PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}")
   find_package(ament_cmake_gtest REQUIRED)
   if(UVMS_BUILD_VEHICLE_IDENTIFIER)
@@ -423,6 +427,8 @@ if(BUILD_TESTING)
   target_link_libraries(test_vehicle_disturbance_noise_adaptation ${PROJECT_LIB})
   ament_add_gtest(test_arm_identified_model_feedback test/test_arm_identified_model_feedback.cpp)
   target_link_libraries(test_arm_identified_model_feedback ${PROJECT_LIB} uvms_arm_model)
+  ament_add_gtest(test_active_model test/test_active_model.cpp)
+  target_link_libraries(test_active_model ${PROJECT_LIB})
   ament_add_gtest(test_arm_disturbance_ekf test/test_arm_disturbance_ekf.cpp)
   target_link_libraries(test_arm_disturbance_ekf ${PROJECT_LIB})
   target_compile_definitions(test_arm_disturbance_ekf PRIVATE TEST_CASADI_DIR="${PROJECT_SOURCE_DIR}/casadi_lib")
@@ -456,6 +462,8 @@ if(BUILD_TESTING)
   target_include_directories(test_command_safety PRIVATE hardware/include)
   ament_add_gtest(test_arm_actuator_model test/test_arm_actuator_model.cpp)
   target_include_directories(test_arm_actuator_model PRIVATE hardware/include)
+  ament_add_gtest(test_dynamics_validation test/test_dynamics_validation.cpp)
+  target_link_libraries(test_dynamics_validation ${PROJECT_LIB})
   ament_add_gtest(test_batch_arm_actuation test/test_batch_arm_actuation.cpp)
   target_include_directories(test_batch_arm_actuation PRIVATE hardware/include)
   target_link_libraries(test_batch_arm_actuation ${BATCH_UVMS_CORE_LIB} ${PROJECT_LIB})

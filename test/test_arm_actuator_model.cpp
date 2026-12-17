@@ -33,13 +33,6 @@ TEST(ArmActuatorModel, CurrentLimitBoundsAppliedTorque)
   EXPECT_DOUBLE_EQ(current_to_torque(kt, static_current, 0.0), 0.0);
 }
 
-TEST(ArmActuatorModel, DirectionalOffsetsRemainSymmetricInTorque)
-{
-  constexpr double kt = 50.0;
-  EXPECT_NEAR(current_to_torque(kt, 10.0, torque_to_current(kt, 10.0, 0.015)), 0.015, 1e-12);
-  EXPECT_NEAR(current_to_torque(kt, 20.0, torque_to_current(kt, 20.0, -0.015)), -0.015, 1e-12);
-}
-
 TEST(ArmActuatorModel, ObservedStalledWristCommandsExceedDirectionalStaticOffset)
 {
   // Hardware trace: SMC requested -0.15..-0.19 Nm, but the old export

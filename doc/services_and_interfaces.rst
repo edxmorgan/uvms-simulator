@@ -238,11 +238,61 @@ Supported ``BackendRobotCommand.command`` values:
 - ``replay_status``: report execution ID, state, profile, pass count, timing
   and pending reset status.
 - ``grasper``: use ``name: open`` or ``name: close``.
+- ``set_ik_align_vehicle_heading``: enable or disable heading alignment with
+  the selected IK task axis using
+  ``name: on`` or ``name: off``. Applies to the next task-space plan;
+  ``get_state`` reports ``ik_align_vehicle_heading``.
 - ``set_ik_tool_axis``: set the task-space tool axis from ``vector3``.
 - ``set_ik_base_align_weight``: set the IK base-alignment weight from
   ``scalar``.
 - ``start_mcap_recording``: start the MCAP recorder.
-- ``stop_mcap_recording``: stop the active MCAP recording.
+- ``start_synchronized_recording``: start MCAP with an RViz video in the same
+  session folder. ``start_video_recording`` selects the same mode.
+- ``save_rviz_picture``: capture a PNG with its short MCAP context session.
+- ``stop_recording``: stop and finalize the current recording session, including
+  video when enabled. ``stop_mcap_recording`` calls the same session stop.
+
+Recording automation
+~~~~~~~~~~~~~~~~~~~~
+
+Scripts use ``/backend/robot_command`` and the same recording coordinator as the
+RViz menu. Recording commands apply to the recording session rather than to an
+individual robot; the bag records its configured topics.
+
+.. code-block:: bash
+
+   # Start MCAP data recording.
+   ros2 service call /backend/robot_command simlab/srv/BackendRobotCommand \
+     "{command: start_mcap_recording}"
+
+   # Alternatively, start MCAP together with RViz video.
+   ros2 service call /backend/robot_command simlab/srv/BackendRobotCommand \
+     "{command: start_synchronized_recording}"
+
+   # Check the authoritative backend session state.
+   ros2 service call /backend/robot_command simlab/srv/BackendRobotCommand \
+     "{robot_index: 0, command: get_state}"
+
+   # Finalize the current session.
+   ros2 service call /backend/robot_command simlab/srv/BackendRobotCommand \
+     "{command: stop_recording}"
+
+The response's ``success`` acknowledges request admission, not asynchronous
+completion. Parse the JSON returned by ``get_state`` and inspect
+``recording_session``: ``state``, ``mode``, ``session_id``, ``session_directory``,
+``bag_dir``, ``video_path``, ``stop_requested``, and ``error``. Wait for
+``state=recording`` before beginning the experiment; after stopping, wait for
+``state=idle`` and check ``error``. ``mode=mcap`` records data, while ``mode=both``
+also captures video. An active session rejects another start.
+
+For a conditional stop, pass the ``session_id`` obtained from ``get_state`` in
+``BackendRobotCommand.name``. A different ID rejects the stop without affecting
+the current session. An empty name stops the current session, as the menu does.
+
+The lower-level ``/bag_recorder_node/session`` service
+(``simlab/srv/RecordingSession``) is the coordinator's owner-checked writer
+protocol. Backend automation uses the commands above so lifecycle, video,
+timestamp transfer and cleanup remain coordinated by one owner.
 
 Pose and waypoint commands
 ~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -310,6 +360,31 @@ Examples:
 
 An accepted service request may start asynchronous work. Use planner results,
 replay status or scene status to determine completion.
+
+Robot commands address ``robot_index`` without changing GUI selection. Only
+``select_robot`` changes selection. Each robot owns its targets; the GUI renders
+the same backend state. Pose inputs must be finite with a nonzero quaternion.
+``get_state`` returns JSON in ``message`` with the addressed robot's current
+selections, available options, targets and stored waypoints. It is read-only.
+
+Motion execution
+~~~~~~~~~~~~~~~~
+
+Use ``/backend/execute_motion`` (``simlab/action/ExecuteMotion``) when the caller
+needs execution feedback, cancellation and a terminal arrival result::
+
+   ros2 action send_goal /backend/execute_motion simlab/action/ExecuteMotion \
+     "{robot_index: 0, command: plan_execute, timeout_sec: 120.0}" --feedback
+
+The action executes the robot's stored targets through the same backend as the
+menu. ``command: waypoints`` executes its stored vehicle waypoint mission.
+Success requires an accepted reference and measured arrival; planner success
+alone is insufficient. Cancellation and timeout stop the owned motion. A newer
+robot command supersedes the action without stopping the newer request.
+
+The recorder publishes its authoritative recording flag, bag directory and error
+as JSON on the durable ``/bag_recorder_node/status`` topic. Both direct recorder
+services and backend/menu recording commands update this same state.
 
 Replay execution identity
 ~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -382,7 +457,8 @@ the separate backend world command interface.
 
 Accepted obstacles appear in RViz and enter the shared collision world.
 The selected planner searches for a collision-free replacement path. The
-generated trajectory is not collision-checked again before execution. Cooldown and hysteresis
+compiled vehicle reference is checked again over its actual timed curve,
+including braking excursions, before admission. Cooldown and hysteresis
 limit repeated planning requests. A rejected replacement leaves the previous
 reference active; no automatic collision hold or retreat is performed.
 
@@ -397,11 +473,30 @@ The ``/planner`` action uses ``simlab/action/PlanVehicle``::
 Supply world-frame start/goal positions, quaternions in wxyz order, planner name,
 time limit and collision radius. ``dynamic_obstacle_prediction_speed > 0`` enables
 time-indexed obstacle predictions; otherwise collision checks use the snapshot.
+The time limit must be finite, positive and no greater than the server's
+``max_planning_time`` (default one second). Cancellation interrupts the search
+and discards its result.
 
 Results contain success, path positions/orientations, waypoint count and length.
 Feedback reports the planning stage. Built-in planners are ``Bitstar``,
 ``RRTstar`` and ``RRTConnect``. SimLab validates the result before trajectory
 execution; planner success alone does not mean the robot has started moving.
+
+The same launch-owned server exposes explicit preparation/solver actions:
+
+- ``/planner/endpoint_ik`` uses ``simlab/action/SolveEndpointIK``.
+- ``/planner/vehicle_trajectory`` uses ``simlab/action/PrepareVehicleTrajectory``.
+- ``/planner/whole_body`` uses ``simlab/action/PlanWholeBody``.
+
+These actions are advertised after static FCL/native/solver assets are ready.
+Their request/result payloads use validated schemas and carry robot identity,
+scene revision and a finite time limit. Live TF and measured state are captured
+per request; admission rechecks them before execution. Scene commit swaps the
+planner world through the held-scene protocol. Robot does not spawn a private
+planning process. Stage feedback, cooperative cancellation and deadline checks
+cover bounded native operations; a late or canceled result cannot replace the
+previous reference. ``get_state.task_planner_ready`` reports API availability
+without a manual geometry-preparation or reselect workflow.
 
 State Topic
 -----------
@@ -522,10 +617,11 @@ Build both the simulator and SimLab with a working MOSEK SDK/license::
      -DUVMS_MOSEK_PLATFORM="$HOME/mosek/11.0/tools/platform/linux64x86"
    source install/setup.bash
 
-Interactive simulation then starts identification with the normal sensor rates;
-no separate sensor YAML is needed. Use submerged, uncoupled, zero-current motion
+Interactive mode starts the identifier nodes idle. Use **Model Calibration** in
+the RViz interactive-marker menu to explicitly start a calibration session.
+No separate sensor YAML is needed. Use submerged, uncoupled, zero-current motion
 with effort control. Vary translation and rotation; hovering cannot identify a
-full model. Initial collection takes about 34 seconds at 10 Hz, followed by
+full model. Initial collection takes about 104 seconds at 10 Hz, followed by
 validation on new measurements.
 
 Read the short status::
@@ -537,8 +633,9 @@ Run the automated solver and noisy CPU-plant qualification from the workspace::
    ./build/ros2_control_blue_reach_5/test_identification_solver
 
 ``/vehicle_identification/<robot GPIO>/candidate`` contains detailed results.
-Only validated retained models feed the simulation EKF; controller and plant
-parameters are unchanged. Set ``vehicle_identifier_config:=off`` to disable it.
+Calibration uses the kinematic Kalman filter for PID feedback and raw sensor
+observations for fitting. It never applies candidate or retained parameters to
+the estimator, controller or plant during the session. Set ``vehicle_identifier_config:=off`` to disable it.
 
 Hardware uses ``vehicle_identification_hardware.yaml``. Confirm thrust
 calibration and model assumptions in that configuration before enabling it.
@@ -549,8 +646,8 @@ use in control.
 Manipulator identification
 --------------------------
 
-The build above enables both identifiers. Interactive mode starts arm
-identification automatically; use ``arm_identifier_config:=off`` to disable it.
+The build above enables both identifiers. Interactive mode keeps arm
+identification idle until a calibration session is requested; use ``arm_identifier_config:=off`` to disable it.
 
 Hardware arm identification is observation-only: it uses the same 48-parameter
 model and validation, but does not update the hardware EKF or controller.
@@ -591,32 +688,129 @@ retained models, excitation rank and independent prediction errors.
 more stationary samples will not help. A rejected replacement preserves the
 previous validated model unless later measurements repeatedly contradict it.
 
-Validated arm and gripper models update their simulation EKFs. The summary
-shows ``new model pending acknowledgement`` until the estimator confirms the
-handover, then ``identified model applied``. Controller and plant parameters
-are unchanged. Reset, invalidation or loss of identifier updates restores the
-default estimator. Position/velocity estimates and their covariance are preserved
-at handover; disturbance estimates are reinitialized for the new model.
+Calibration sessions and reports
+--------------------------------
 
-Link parameters are physically constrained representatives, not unique recovered
-masses or inertias. Acceptance checks later torque prediction, with default RMS
-limits of 0.03 Nm per arm joint and 0.1 in the gripper model's effort units.
+Select **Model Calibration -> Vehicle / Arm / Gripper -> Start task calibration**.
+**Progress and results** opens a read-only panel with candidate and validated
+parameters, information rank, normalized independent prediction RMS, diagnostics
+and the saved report path. **Cancel calibration** stops the session. Identifiers
+must be built and their MOSEK preflight must succeed before motion can start.
 
-The ``start``, ``stop`` and ``reset`` Trigger services share that prefix.
-Stop/reset clear identification without stopping robot motion; call start to
-collect again. Run the plant and validation tests with::
+The session uses the existing CmdReplay controller with ordinary PID reference
+tracking. Select the tuned PID first. Its effective gains, actuator limits and
+gravity/model feedforward remain unchanged. Reports record the complete PID
+configuration and its hash; changing it during a session invalidates that session.
+The other subsystem holds its measured starting pose with the same PID.
+Other feedback controllers and disturbance EKF feedback are rejected. Fitting
+uses raw sensor observations and measured motor-current-derived torque on the
+hardware arm, or the applied actuator input in simulation. PID feedforward is
+never substituted for measured torque. A prior feedforward model can affect
+tracking and excitation quality; it does not supply the identification target.
 
-   ./build/ros2_control_blue_reach_5/test_arm_identification
+The 240-second task is derived from key poses in the existing
+``stabilization_tracking_pid`` profile. Smooth transit/inspection views,
+reach/retract motions, and gripper opening/closing replace periodic dither.
+A later task pass uses a different order to check independent prediction quality.
+References begin/end at the measured pose, remain inside actuator travel margins,
+and are checked against joint velocity limits before motion starts.
+The actual sensor observations and applied input, not references, enter fitting.
+The original replay profiles and recordings are not overwritten. The previous
+replay configuration is restored when the session ends; PID configuration is
+never overridden by calibration.
+Loss of command ownership, stale diagnostics, failed fitting or cancellation ends
+the session. Completing the motion alone does not validate a model.
 
+Reports, exact reference arrays and raw observation packets are saved under
+``~/ros_ws/calibrations/<robot prefix>/`` with unique session IDs. Reports contain
+parameters, validation diagnostics, reference and observation paths with SHA-256 hashes. Normalized RMS
+at or below 1 passes the configured error scale; -1 means not evaluated. These
+engineering limits are not statistical confidence bounds. Arm inertial
+parameters and submerged W/B include nonunique representatives: assess the
+observable combinations and independent predictions, not individual truth claims.
 
-Related Guides
---------------
+For simulated arm calibration, launch with ``arm_joint_locks:=false`` to release
+the artificial joint brakes. Locked-joint reactions are unmeasured and cannot
+be treated as actuator torque; the normal launch default remains unchanged.
+The session rejects this unsupported setup before motion.
 
-- Use :doc:`controls_and_menus` for RViz menu, joystick, and task behavior.
-- Use :doc:`replay_and_experiments` for command replay profiles and replay
-  logging.
-- Use :doc:`sensors_and_perception` for sensor topics, camera launch options,
-  and perception-facing camera streams.
+Hardware excitation also requires ``calibration_hardware_qualified:=true`` for
+an operator-prepared setup: fixed-base arm with checked current-to-torque
+conversion, or submerged vehicle with valid DVL and calibrated thrust. Set the
+vehicle identifier's existing hardware configuration confirmation after checking
+its assumptions. The vehicle task uses reduced translation on hardware; arm tasks retain their
+operational joint range subject to the robot's limits. Prepare clearance for the
+derived task path before enabling hardware calibration. Hardware gripper identification
+remains unavailable until its current-to-force calibration is qualified. Dry
+vehicle tests cannot qualify the vehicle dynamics model with invalid DVL.
+
+Service clients use the same workflow as the menu::
+
+   ros2 service call /backend/robot_command simlab/srv/BackendRobotCommand \
+     "{robot_index: 0, command: calibration_start, name: vehicle}"
+   ros2 service call /backend/robot_command simlab/srv/BackendRobotCommand \
+     "{robot_index: 0, command: calibration_status}"
+   ros2 service call /backend/robot_command simlab/srv/BackendRobotCommand \
+     "{robot_index: 0, command: calibration_cancel}"
+
+One active model for controllers and estimators
+-----------------------------------------------
+
+After a successful calibration, select **Model Calibration -> Apply validated
+models**. This merges the newly validated vehicle/arm/gripper results into one
+active model for the selected robot. The same version is delivered to PID model
+feedforward, inverse dynamics, SMC, every OGES controller, whole-body planning and
+the native observer models. Estimated candidates are never applied automatically.
+The simulator's hidden plant parameters are independent and are not changed.
+
+The registry stages and validates both native components, updates all controller
+model layouts, then waits for native control-cycle acknowledgement. Motion is
+stopped during this transaction and requires an explicit new execution action.
+Failure restores the previous model across consumers; a failed rollback leaves
+motion disabled. Native identifier topics cannot bypass this boundary. Periodic
+version checks detect a restarted or inconsistent consumer and stop motion before
+resynchronizing it. PID gains and actuator limits are not model parameters and
+are not changed by Apply.
+
+The authoritative model is saved atomically at
+``~/.config/uvms/models/<robot prefix>/<hardware configuration>/active.json``.
+For example, a fully physical robot uses ``vehicle_hardware__arm_hardware``;
+a simulated vehicle with a physical arm uses ``vehicle_sim__arm_hardware``.
+These configurations retain independent models, so switching launch flags cannot
+reuse simulation calibration on hardware or block startup with a different identity.
+Older files directly under the robot prefix are preserved and copied into their
+matching configuration on first use. The active file contains the complete
+parameter profile, calibration flags/provenance, revision and SHA-256. Concurrent
+sessions cannot silently overwrite a newer version. Individual calibration JSON
+reports and observation archives remain immutable audit evidence; they are not
+separate live model sources.
+
+**Progress and results** displays the active version, estimator mode, pending
+validated results and active versus fitted parameters. Its buttons also allow
+importing old validated reports or a nominal model profile. Importing a nominal
+profile clears calibration qualification and selects kinematic Kalman. All such
+updates go through the same shared-model transaction, including the existing
+controller configuration ``set_model`` operation.
+
+Choose **Use calibrated EKF** after all required model components have been
+calibrated and applied. The estimator changes at a control-cycle boundary without
+restarting ROS. Navigation/joint position and velocity estimates are retained;
+old-model disturbance states/covariance are discarded. **Use kinematic Kalman**
+returns to model-independent feedback before another calibration.
+
+At startup, ``state_estimator:=disturbance_ekf`` reads the active model store.
+Without a complete validated active model, simulation starts in kinematic Kalman
+with a diagnostic instead of requiring report filenames. ``calibration_reports``
+remains an optional compatibility import for older saved results. Physical arm
+EKF state feedback remains unqualified; physical model updates can still be
+applied to its controllers and observer model in kinematic mode.
+
+The committed snapshot is available on ``/active_model/<robot prefix>``
+(``ros2_control_blue_reach_5/msg/ActiveModel``). Native endpoints
+``/<prefix>set_vehicle_model`` and ``/<prefix>set_arm_model`` use
+``ros2_control_blue_reach_5/srv/SetActiveModel`` with prepare/commit/abort/status
+operations. The frontend registry owns these transactions; consumers acknowledge
+the full committed parameter snapshot, not merely message receipt.
 
 Disturbance interfaces
 ----------------------

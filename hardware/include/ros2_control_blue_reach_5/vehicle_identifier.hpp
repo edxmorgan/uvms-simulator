@@ -33,6 +33,7 @@ class LiveWindow {
   explicit LiveWindow(std::size_t horizon = 4200, double max_gap = .05, double integration_seconds = 0.);
   bool push(const Measurement &);
   void reset();
+  void set_horizon(std::size_t horizon);
   std::optional<Window> snapshot() const;
   std::size_t epoch() const { return epoch_; }
   std::size_t size() const { return rows_.size(); }
@@ -115,6 +116,7 @@ class ModelRetention {
   bool fixed_weight_, stale_ = false;
   std::optional<std::size_t> epoch_;
   std::optional<Saved> retained_, pending_;
+  double retained_error_ = -1.;
   // One validated informative window, bounded independently of run duration.
   std::optional<Window> archive_;
   double archive_information_ = 0.;

@@ -89,6 +89,7 @@ public:
   bool write_failed() const { return write_failed_.load(std::memory_order_relaxed); }
   bool read_failed() const { return read_failed_.load(std::memory_order_relaxed); }
   std::string diagnostics() const;
+  bool ready_for_periodic_batch() const;
 
 private:
   /**
@@ -112,6 +113,7 @@ private:
   // Serial port poller
   int handle_{-1};
   mutable SerialTrace trace_;
+  mutable std::atomic<std::int64_t> last_rx_ns_{0}, last_write_ns_{0}, max_write_ns_{0}, max_tx_lock_wait_ns_{0};
   mutable std::atomic<std::uint64_t> received_bytes_{0}, rejected_frames_{0}, read_errors_{0}, write_errors_{0};
   mutable std::mutex tx_mutex_;
   mutable std::atomic<bool> write_failed_{false};

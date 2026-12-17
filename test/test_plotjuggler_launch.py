@@ -1,24 +1,25 @@
-"""Exercise installation selection without launching a GUI or requiring Snap."""
+"""Check launch handoffs and thread limits without starting robot processes."""
 import importlib.util
 from pathlib import Path
-import pytest
 
 PATH = Path(__file__).resolve().parents[1] / 'bringup/launch/robot_system_multi_interface.launch.py'
 
-@pytest.mark.parametrize('v4,v3,snap,expected', [
-    ('/local/bin/plotjuggler4', '/snap/bin/plotjuggler', True, ['/local/bin/plotjuggler4']),
-    (None, '/usr/bin/plotjuggler', True, ['/usr/bin/plotjuggler', '--buffer_size', '10']),
-    (None, '/snap/bin/plotjuggler', True, ['/snap/bin/plotjuggler', '--buffer_size', '10']),
-    (None, None, True, ['/snap/bin/plotjuggler', '--buffer_size', '10']),
-    (None, None, False, ['plotjuggler', '--buffer_size', '10']),
-])
-def test_plotjuggler_installation_selection(monkeypatch, v4, v3, snap, expected):
-    spec = importlib.util.spec_from_file_location('plotjuggler_launch', PATH)
+
+def test_launch_conflict_rejected_before_configuration_or_robot_actions():
+    import uuid
+    from types import SimpleNamespace
+    import pytest
+    from simlab.process_lifecycle import ResourceLease
+    spec = importlib.util.spec_from_file_location('conflicting_launch', PATH)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    monkeypatch.setattr(module.shutil, 'which', lambda name: {'plotjuggler4': v4, 'plotjuggler': v3}[name])
-    monkeypatch.setattr(module.os, 'access', lambda path, mode: snap and path == '/snap/bin/plotjuggler')
-    assert module._plotjuggler_command('10') == expected
+    domain = int(uuid.uuid4().hex[:8], 16)
+    # No launch configuration is supplied: a conflict must exit before even
+    # resolving arguments, and therefore before publishing robot_description.
+    context = SimpleNamespace(environment={'ROS_DOMAIN_ID': str(domain)})
+    with ResourceLease(f'interactive-domain-{domain}'):
+        with pytest.raises(RuntimeError, match=f'interactive-domain-{domain}'):
+            module.launch_setup(context)
 
 
 def test_launch_math_thread_defaults_respect_user_environment(monkeypatch):
@@ -51,15 +52,27 @@ def test_two_robot_launch_descriptions_are_explicit_xml_strings(monkeypatch, tmp
     spec = importlib.util.spec_from_file_location('description_launch', PATH)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    # This evaluates launch actions without taking ownership of the live domain.
+    monkeypatch.setattr('simlab.process_lifecycle.acquire_launch_lease', lambda domain: None)
     context = LaunchContext()
     context.launch_configurations.update({
         'use_vehicle_hardware':'false', 'use_manipulator_hardware':'false',
         'sim_robot_count':'2', 'task':'interactive', 'launch_voxelviz':'true',
-        'cleanup_stale_nodes':'false', 'gui':'false'})
+        'gui':'false'})
+    # Startup must never signal another stack with generic executable names.
+    def unexpected_signal(*args):
+        raise AssertionError('launch attempted to signal an unrelated process')
+    monkeypatch.setattr(module.os, 'kill', unexpected_signal)
     for action in module.generate_launch_description().entities:
         if isinstance(action, DeclareLaunchArgument):
             action.execute(context)
     captured = []
+    commands = []
+    original_process = module.ExecuteProcess
+    def process(*args, **kwargs):
+        commands.append(kwargs.get('cmd', []))
+        return original_process(*args, **kwargs)
+    monkeypatch.setattr(module, 'ExecuteProcess', process)
     original_node = module.Node
     def node(*args, **kwargs):
         captured.extend(p for p in kwargs.get('parameters', [])
@@ -68,6 +81,9 @@ def test_two_robot_launch_descriptions_are_explicit_xml_strings(monkeypatch, tmp
     monkeypatch.setattr(module, 'Node', node)
     monkeypatch.setattr(module, '_runtime_file_path', lambda name: str(tmp_path / name))
     module.launch_setup(context)
+    switch = next(cmd for cmd in commands if cmd[:3] == ['python3', '-m', 'bringup.activate_controllers'])
+    assert switch[3:5] == ['--controller-manager', '/controller_manager']
+    assert len(switch[5:]) == 4
     assert len(captured) >= 10
     descriptions = []
     for parameters in captured:

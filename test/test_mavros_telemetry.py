@@ -11,13 +11,14 @@ from bringup.mavros_telemetry import MavrosTelemetry
 
 def helper():
     node = Mock()
-    node.rates = [(30, 200.0), (137, 10.0), (27, 200.0)]
+    node.rates = [(30, 200.0), (137, 100.0), (27, 200.0)]
     node.refresh_s = 60.0
     node.connected = True
     node.state_received = 100.0
     node.pending = None
     node.pending_since = 0.0
     node.index = 0
+    node.accepted = set()
     node.next_attempt = 0.0
     node.client.service_is_ready.return_value = True
     node.client.call_async.side_effect = lambda request: Future()
@@ -46,7 +47,7 @@ def test_rates_and_refresh():
     assert node.client.call_async.call_args.args[0].message_id == 30
 
 
-def test_rejection_and_timeout_retry_same_request():
+def test_rejection_and_timeout_do_not_starve_other_streams():
     node = helper()
     tick(node)
     node.pending.set_result(MessageInterval.Response(success=False))
@@ -54,14 +55,16 @@ def test_rejection_and_timeout_retry_same_request():
     tick(node, 102.0)
     assert node.client.call_async.call_count == 1
     tick(node, 103.0)
+    assert node.client.call_async.call_args.args[0].message_id == 137
     pending = node.pending
     node.state_received = 109.0
     tick(node, 109.0)
     assert pending.cancelled()
-    assert node.index == 0
+    assert node.index == 2
     node.state_received = 112.0
     tick(node, 112.0)
     assert node.client.call_async.call_count == 3
+    assert node.client.call_async.call_args.args[0].message_id == 27
 
 
 def test_disconnect_and_reconnect():

@@ -30,7 +30,7 @@ Each replay profile contains:
 
 - ``commands.csv``: the time-indexed command sequence.
 - ``replay.json``: metadata describing the CSV columns, reset state, dynamics
-  profile, subsystem mode, repeat behavior, and optional replay CSV logging.
+  profile, subsystem mode, repeat behavior, and optional replay MCAP recording.
 
 The folder name appears in the profile menu. Copy an installed profile when
 creating an experiment.
@@ -193,33 +193,60 @@ before playback. Reference tracking also clears controller memory and accumulate
 performance metrics; gains and model parameters are retained. Missing feedback
 controllers reject playback.
 
-Replay CSV Logging
-------------------
+Replay Recording
+----------------
 
-Set ``recording.enabled: true`` in ``replay.json`` to write per-pass CSV logs
-under ``~/ros_ws/recordings/replay_sessions``. Columns include joint state and
-effort, vehicle state and wrench, commands, and obstacle IDs. When obstacles are
-present, a ``*_dynamic_obstacles.json`` sidecar stores start/end snapshots.
+Set ``recording.enabled: true`` in ``replay.json`` to record the pass through
+the same MCAP session owner used by **Data Recording**. Replay joins a current
+MCAP/video session or starts MCAP when idle. Playback waits for recording and
+the replay sample subscription to be ready; rejected or timed-out admission
+prevents that recorded pass from starting.
 
-Leave this option false when only the standard MCAP recording is needed.
-MCAP captures the time-varying ROS streams; CSV logging covers the replay pass.
+Replay records measured joint/vehicle state and effort, reference targets,
+replay control commands, and obstacle IDs on ``/<prefix>/replay/session``. The
+``simlab.replay_session.v1`` sample records preserve the former row field names
+inside ``row``; ``wall_time_sec`` is host wall time, ``stamp_ns`` is ROS time,
+and ``sim_time_sec`` is simulator time. Profile, pass index, robot prefix and a
+unique replay ID identify each execution. Start/stop context enters the owner's
+final MCAP batch on ``/recording/video_sync``; the full authoritative obstacle
+stream is recorded on ``/dynamic_obstacles``.
+
+No replay CSV or obstacle JSON files are written. Command CSV and ``replay.json``
+files remain profile inputs. If several replays share an automatically started
+session, the last replay participant ends it. Replays never stop a session
+started by the user or a replacement session. Stopping that shared recording
+manually ends replay recording without automatically restarting it.
+
+Sample rows use normal reliable ROS topic recording, with its asynchronous
+delivery limits. Clock/video synchronization records use the owner-checked
+batch protocol. Leave the profile option false when only standard MCAP topics
+are needed and replay-specific plotting rows are unnecessary.
 
 Plot Replay Sessions
 --------------------
 
 Plot a recorded pass::
 
-   ros2 run simlab plot_replay_session session.csv --time sim_time_sec --only pose
+   ros2 run simlab plot_replay_session /path/to/session --time sim_time_sec --only pose
    ros2 run simlab plot_replay_session --only arm --arm e,d
+   ros2 run simlab plot_replay_session /path/to/session --robot-prefix robot_1_ --pass-index 2
+   ros2 run simlab plot_replay_session /path/to/session --replay-id robot_1_:EXECUTION_ID
 
-Omitting the CSV path selects the newest file in ``recordings/replay_sessions``.
+The session path may identify a recording directory, its ``mcap`` child, or an
+MCAP file. Omitting it selects the newest MCAP session under ``recordings``.
+Ambiguous robot/profile/pass executions require filtering; ``--replay-id`` selects
+one execution when the same pass was run repeatedly in a shared session. Historical CSV files
+can still be supplied explicitly for plotting; they are no longer produced.
 Use ``--help`` for all selections. Time can be ``replay_time_sec`` (default),
 ``sim_time_sec`` or ``wall_time_sec``.
 
 The ROS node accepts equivalent parameters (underscores replace hyphens)::
 
    ros2 run simlab replay_plot_node --ros-args \
-     -p csv:=/absolute/path/session.csv -p only:=arm -p arm:=e,d
+     -p session:=/absolute/path/session -p robot_prefix:=robot_1_ \
+     -p pass_index:=2 -p only:=arm -p arm:=e,d
+
+Use ``-p replay_id:=robot_1_:EXECUTION_ID`` to select an individual execution.
 
 MCAP to Replay Profiles
 -----------------------
@@ -234,7 +261,7 @@ Convert one robot from that bag into a CmdReplay profile with:
 .. code-block:: bash
 
    ros2 run simlab mcap_to_replay_profile \
-       ~/ros_ws/recordings/mcap/uvms_bag_YYYYmmdd_HHMMSS \
+       ~/ros_ws/recordings/YYYYmmdd_HHMMSS_microseconds_session/mcap \
        my_replay_profile \
        --robot-prefix robot_1_ \
        --dynamics-profile dory_alpha

@@ -156,7 +156,15 @@ def rviz_file_configure(use_vehicle_hardware, use_manipulator_hardware, robot_pr
         name="planned waypoints",
         enabled=True,
         depth=100,
+        durability="Transient Local",
     )
+    # Live references are latest state, not a history of path-marker updates.
+    # Each robot owns a complete body/tool snapshot stream and reader queue.
+    for prefix in robot_prefixes:
+        rviz_marker_array_display(
+            new_rviz_config, topic=f"/{prefix}/reference/markers",
+            name=f"{prefix} motion reference", depth=1,
+            reliability="Best Effort", durability="Volatile")
     rviz_marker_array_display(
         new_rviz_config,
         topic="/dynamic_obstacle_markers",
@@ -436,7 +444,8 @@ def rviz_contact_markers_display(rviz_config,
                                  topic,
                                  name,
                                  enabled=True,
-                                 depth=5):
+                                 depth=5,
+                                 *, durability="Volatile"):
     marker_cfg = {
         "Class": "rviz_default_plugins/Marker",
         "Enabled": enabled,
@@ -445,7 +454,7 @@ def rviz_contact_markers_display(rviz_config,
         "Queue Size": 100,
         "Topic": {
             "Depth": depth,
-            "Durability Policy": "Volatile",
+            "Durability Policy": durability,
             "History Policy": "Keep Last",
             "Reliability Policy": "Reliable",
             "Value": topic
@@ -458,7 +467,8 @@ def rviz_contact_markers_display(rviz_config,
 def rviz_marker_array_display(rviz_config,
                               topic,
                               name,
-                              enabled=True):
+                              enabled=True,
+                              *, depth=5, reliability="Reliable", durability="Transient Local"):
     marker_array_cfg = {
         "Class": "rviz_default_plugins/MarkerArray",
         "Enabled": enabled,
@@ -466,10 +476,10 @@ def rviz_marker_array_display(rviz_config,
         "Namespaces": {},
         "Queue Size": 100,
         "Topic": {
-            "Depth": 5,
-            "Durability Policy": "Transient Local",
+            "Depth": depth,
+            "Durability Policy": durability,
             "History Policy": "Keep Last",
-            "Reliability Policy": "Reliable",
+            "Reliability Policy": reliability,
             "Value": topic
         },
         "Value": True
@@ -569,7 +579,7 @@ def rviz_view_configure(robot_prefixes, robot_base_links, rviz_config, task, add
             rviz_config['Visualization Manager']['Views']['Saved'].append(camera_view)
     if task == 'interactive':
         new_view = original_view.copy()
-        new_view['Name'] = f'marker view'
+        new_view['Name'] = 'marker view'
         new_view['Target Frame'] = 'selected_marker_view_frame'
         rviz_config['Visualization Manager']['Views']['Saved'].append(new_view)
 

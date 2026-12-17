@@ -97,7 +97,7 @@ void Driver::setMode(Mode mode, DeviceId device) const
 
   const Packet packet(PacketId::PacketID_MODE, device, mode_setting);
 
-  client_.send(packet);
+  if (!client_.send(packet)) throw std::runtime_error("Reach serial packet write failed");
 }
 
 void Driver::setVelocity(float velocity, DeviceId device) const
@@ -131,7 +131,7 @@ void Driver::request(PacketId packet_type, DeviceId device) const
 
   const Packet packet(PacketId::PacketID_REQUEST_PACKET, device, request_type);
 
-  client_.send(packet);
+  if (!client_.send(packet)) throw std::runtime_error("Reach serial packet write failed");
 }
 
 void Driver::request(std::vector<PacketId> & packet_types, DeviceId device) const
@@ -155,7 +155,7 @@ void Driver::request(std::vector<PacketId> & packet_types, DeviceId device) cons
 
   const Packet packet(PacketId::PacketID_REQUEST_PACKET, device, request_types);
 
-  client_.send(packet);
+  if (!client_.send(packet)) throw std::runtime_error("Reach serial packet write failed");
 }
 
 void Driver::subscribe(PacketId packet_type, const std::function<void(Packet)> & callback)
@@ -176,7 +176,7 @@ void Driver::sendFloat(float value, PacketId packet_type, DeviceId device_id) co
 
   const Packet packet(packet_type, device_id, reinterpretted_vector);
 
-  client_.send(packet);
+  if (!client_.send(packet)) throw std::runtime_error("Reach serial packet write failed");
 }
 
 void Driver::enableHeartbeat(int freq)

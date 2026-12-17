@@ -1,3 +1,5 @@
+#include "ros2_control_blue_reach_5/calibration_admission.hpp"
+#include "ros2_control_blue_reach_5/dynamics_validation.hpp"
 // Copyright (C) 2024 Edward Morgan
 //
 // This program is free software: you can redistribute it and/or modify
@@ -41,10 +43,7 @@ namespace ros2_control_blue_reach_5
 
         double gravity_magnitude(const std::array<double, 3> &gravity_vector)
         {
-            return std::sqrt(
-                gravity_vector[0] * gravity_vector[0] +
-                gravity_vector[1] * gravity_vector[1] +
-                gravity_vector[2] * gravity_vector[2]);
+            return std::hypot(gravity_vector[0], gravity_vector[1], gravity_vector[2]);
         }
 
         double dense_vector_value(const casadi::DM &matrix, const std::size_t index)
@@ -81,6 +80,7 @@ namespace ros2_control_blue_reach_5
 
     void SimReachSystemMultiInterfaceHardware::reset_joint_estimators()
     {
+        disturbance_metadata_.reset();
         arm_x_est_ = casadi::DM::zeros(12, 1);
         arm_P_est_ = casadi::DM::eye(12) * 0.001;
         arm_Q_ = casadi::DM::zeros(12, 12);
@@ -126,6 +126,10 @@ namespace ros2_control_blue_reach_5
         std::copy(parameters.begin(), parameters.end(), estimator_model_readback_.begin());
 
         reset_identified_models();
+        if(!calibrated_arm_model_.empty()) {
+            estimator_nominal_parameters_=casadi::DM(calibrated_arm_model_);
+            std::copy(calibrated_arm_model_.begin(),calibrated_arm_model_.end(),estimator_model_readback_.begin());
+        }
         const std::size_t nj = get_hardware_info().joints.size();
         x_est_list_.resize(nj);
         P_est_list_.resize(nj);
@@ -166,6 +170,11 @@ namespace ros2_control_blue_reach_5
         x_est_list_[index](0) = state.position;
         x_est_list_[index](1) = state.velocity;
         x_est_list_[index](2) = state.acceleration;
+        if(index==4 && !calibrated_gripper_model_.empty()) {
+            const auto &p=calibrated_gripper_model_;
+            gripper_observer_.handover(Eigen::Vector2d(state.position,state.velocity),
+                Eigen::Matrix2d::Identity()*.001,Eigen::Vector3d(p[0],p[1],p[2]));
+        }
         if (index < 4)
         {
             arm_x_est_(static_cast<int>(index)) = state.position;
@@ -411,7 +420,24 @@ namespace ros2_control_blue_reach_5
         disturbance_receiver_.reset();
         for(auto &subscription:identification_subscriptions_)subscription.reset();
         executor_.reset();
+        active_model_endpoint_.stop();
         node_frames_interface_.reset();
+    }
+
+    bool SimReachSystemMultiInterfaceHardware::select_state_estimator()
+    {
+        const auto &parameters = get_hardware_info().hardware_parameters;
+        const auto option = parameters.find("state_estimator");
+        const std::string selected = option == parameters.end() ? "kinematic_kalman" : option->second;
+        if (selected != "kinematic_kalman" && selected != "disturbance_ekf") {
+            RCLCPP_ERROR(rclcpp::get_logger("SimReachSystemMultiInterfaceHardware"),
+                "state_estimator must be kinematic_kalman or disturbance_ekf");
+            return false;
+        }
+        disturbance_estimator_enabled_ = selected == "disturbance_ekf";
+        RCLCPP_INFO(rclcpp::get_logger("SimReachSystemMultiInterfaceHardware"),
+            "Arm state estimator: %s", selected.c_str());
+        return true;
     }
 
     hardware_interface::CallbackReturn SimReachSystemMultiInterfaceHardware::on_init(
@@ -431,19 +457,48 @@ namespace ros2_control_blue_reach_5
         // Print the CasADi version
         std::string casadi_version = CasadiMeta::version();
         RCLCPP_INFO(rclcpp::get_logger("SimReachSystemMultiInterfaceHardware"), "CasADi computer from manipulator system: %s", casadi_version.c_str());
-        RCLCPP_INFO(rclcpp::get_logger("SimReachSystemMultiInterfaceHardware"), "Testing casadi ready for operations");
-        // Use CasADi's "external" to load the compiled dynamics functions
-        utils_service.usage_cplusplus_checks("test", "libtest.so", "reach system");
+        if (!select_state_estimator()) return hardware_interface::CallbackReturn::ERROR;
+        calibrated_arm_model_.clear();calibrated_gripper_model_.clear();
+        if(disturbance_estimator_enabled_) {
+            try {
+                const auto &hp=get_hardware_info().hardware_parameters;
+                const auto arm=uvms::calibration::read(hp,"calibrated_arm_parameters",48);
+                calibrated_gripper_model_=uvms::calibration::read(hp,"calibrated_gripper_parameters",3);
+                const auto context=uvms::calibration::read(hp,"calibrated_arm_context",15);
+                if(!uvms::arm_identification::physical(arm,false) ||
+                   !uvms::arm_identification::physical(calibrated_gripper_model_,true))
+                    throw std::invalid_argument("Nonphysical arm or gripper calibration model");
+                auto parameters=casadi::DM::vertcat(pack_manipulator_dynamics(default_manipulator_dynamics()));
+                for(int j=0;j<4;++j) {
+                    parameters(j)=arm[12*j];
+                    for(int k=0;k<3;++k) parameters(4+3*j+k)=arm[12*j+1+k];
+                    for(int k=0;k<6;++k) parameters(16+6*j+k)=arm[12*j+4+k];
+                    parameters(40+j)=std::max(0.,arm[12*j+10]);
+                    parameters(44+j)=std::max(0.,arm[12*j+11]);
+                }
+                for(int j=0;j<3;++j) parameters(56+j)=context[j];
+                for(int j=0;j<12;++j) parameters(63+j)=context[3+j];
+                calibrated_arm_model_=dense_vector(parameters,81);
+            } catch(const std::exception &error) {
+                RCLCPP_ERROR(rclcpp::get_logger("ArmCalibration"),"%s",error.what());
+                return hardware_interface::CallbackReturn::ERROR;
+            }
+        }
+        // Plant selection is independent of the state-estimator selection.
         utils_service.manipulator_dynamics = utils_service.load_casadi_fun("arm_plant_next", "libmDisturbanceEKF_next.so");
         utils_service.manipulator_joint_lock_dynamics = utils_service.load_casadi_fun("hard_lock_hysteresis", "libLock_f.so");
         utils_service.forward_kinematics = utils_service.load_casadi_fun("fkeval", "libFK.so");
         utils_service.forward_kinematics_com = utils_service.load_casadi_fun("fkcomeval", "libFKcom.so");
         utils_service.base_ext_R_to_vehicle = utils_service.load_casadi_fun("R_base", "libBase_ext_R_vehicle.so");
         utils_service.manip_Exkalman_update = utils_service.load_casadi_fun("ekf_update", "libmEKF_next.so");
-        utils_service.manip_disturbance_predict = utils_service.load_casadi_fun(
-            "arm_disturbance_ekf_predict_locked", "libmDisturbanceEKF_next.so");
-        utils_service.manip_disturbance_update = utils_service.load_casadi_fun(
-            "arm_disturbance_ekf_update_limited", "libmDisturbanceEKF_next.so");
+        utils_service.manip_disturbance_predict = casadi::Function();
+        utils_service.manip_disturbance_update = casadi::Function();
+        {
+            utils_service.manip_disturbance_predict = utils_service.load_casadi_fun(
+                "arm_disturbance_ekf_predict_locked", "libmDisturbanceEKF_next.so");
+            utils_service.manip_disturbance_update = utils_service.load_casadi_fun(
+                "arm_disturbance_ekf_update_limited", "libmDisturbanceEKF_next.so");
+        }
         
 
         robot_prefix = get_hardware_info().hardware_parameters.at("prefix");
@@ -549,11 +604,11 @@ namespace ros2_control_blue_reach_5
         for (const hardware_interface::ComponentInfo &gpio : get_hardware_info().gpios)
         {
             // Existing metadata plus augmented EKF outputs and nominal-model readback.
-            if (gpio.state_interfaces.size() != 179)
+            if (gpio.state_interfaces.size() != 199)
             {
                 RCLCPP_FATAL(
                     rclcpp::get_logger("SimReachSystemMultiInterfaceHardware"),
-                    "GPIO '%s'has %zu state interfaces. 179 expected.", gpio.name.c_str(),
+                    "GPIO '%s'has %zu state interfaces. 199 expected.", gpio.name.c_str(),
                     gpio.state_interfaces.size());
                 return hardware_interface::CallbackReturn::ERROR;
             }
@@ -576,6 +631,7 @@ namespace ros2_control_blue_reach_5
         try
         {
             node_frames_interface_ = std::make_shared<rclcpp::Node>(system_name + "_topics_interface");
+            active_model_endpoint_.start(node_frames_interface_,robot_prefix,true,false);
             disturbance_receiver_ = std::make_shared<DisturbanceReceiver>(
                 node_frames_interface_, robot_prefix, "arm");
 
@@ -601,6 +657,8 @@ namespace ros2_control_blue_reach_5
         }
         reset_joint_estimators();
         for(int i=0;i<2;++i) {
+            identification_subscriptions_[i].reset();
+            if (!disturbance_estimator_enabled_) continue;
             const std::string subsystem=i==0?"arm":"gripper";
             identification_subscriptions_[i]=node_frames_interface_->create_subscription<ArmIdentification>(
                 "/arm_identification/"+get_hardware_info().gpios[0].name+"/"+subsystem,10,
@@ -618,15 +676,13 @@ namespace ros2_control_blue_reach_5
                 response->message = "pause_dynamics requires hold_commands";
                 return;
             }
-            if (request->set_manipulator_dynamics &&
-                (request->manipulator_dynamics.payload_mass < 0.0 ||
-                 request->manipulator_dynamics.payload_inertia[0] < 0.0 ||
-                 request->manipulator_dynamics.payload_inertia[1] < 0.0 ||
-                 request->manipulator_dynamics.payload_inertia[2] < 0.0))
-            {
-                response->success = false;
-                response->message = "payload values must be non-negative";
-                return;
+            if (request->set_manipulator_dynamics) {
+                const auto error = validate_manipulator_dynamics(request->manipulator_dynamics);
+                if (!error.empty()) {
+                    response->success = false;
+                    response->message = error;
+                    return;
+                }
             }
 
             std::unique_lock<std::mutex> request_lock(reset_request_mutex_);
@@ -744,19 +800,17 @@ namespace ros2_control_blue_reach_5
                     return;
                 }
                 const auto &dynamics = request->manipulator;
-                if (dynamics.payload_mass < 0.0 ||
-                    dynamics.payload_inertia[0] < 0.0 ||
-                    dynamics.payload_inertia[1] < 0.0 ||
-                    dynamics.payload_inertia[2] < 0.0)
-                {
+                const auto error = validate_manipulator_dynamics(dynamics);
+                if (!error.empty()) {
                     response->success = false;
-                    response->message = "payload values must be non-negative";
+                    response->message = error;
                     return;
                 }
+                auto parameters = pack_manipulator_dynamics(dynamics);
 
                 std::lock_guard<std::mutex> lock(simulation_state_mutex_);
                 use_coupled_dynamics_ = request->use_coupled_dynamics;
-                manipulator_parameters_ = pack_manipulator_dynamics(dynamics);
+                manipulator_parameters_ = std::move(parameters);
             identification_sample_.reset();
             reset_identified_models();
                 joint_lock_on_deadband_ = dynamics.joint_lock_on_deadband;
@@ -924,6 +978,7 @@ namespace ros2_control_blue_reach_5
                 get_hardware_info().gpios[0].name,
                 "estimated_disturbance.covariance."+std::to_string(i)+"."+std::to_string(j),
                 &disturbance_covariance_[4*i+j]));
+        disturbance_metadata_.export_interfaces(get_hardware_info().gpios[0].name, state_interfaces);
         for (std::size_t i = 0; i < estimator_model_readback_.size(); ++i)
             state_interfaces.emplace_back(hardware_interface::StateInterface(
                 get_hardware_info().gpios[0].name, "estimator_nominal_parameter." + std::to_string(i),
@@ -1026,6 +1081,7 @@ namespace ros2_control_blue_reach_5
         const rclcpp::Time &time, const rclcpp::Duration &period)
     {
         std::lock_guard<std::mutex> lock(simulation_state_mutex_);
+        active_model_endpoint_.apply_pending([this](const msg::ActiveModel &m){apply_active_model(m);});
         delta_seconds = period.seconds();
         time_seconds = time.seconds();
         apply_pending_reset_request();
@@ -1065,70 +1121,78 @@ namespace ros2_control_blue_reach_5
         {
             estimator_valid_ = 0.0;
             RCLCPP_ERROR(rclcpp::get_logger("SimReachSystemMultiInterfaceHardware"),
-                         "Arm disturbance EKF lost completed-step synchronization; reset required");
+                         "Arm state estimator lost completed-step synchronization; reset required");
             return hardware_interface::return_type::ERROR;
         }
-        apply_identified_models();
-        casadi::DM measurement = casadi::DM::zeros(8, 1);
-        for (int i = 0; i < 4; ++i)
-        {
-            measurement(i) = hw_joint_struct_[i].current_state_.position;
-            measurement(4 + i) = hw_joint_struct_[i].current_state_.velocity;
-        }
-        std::vector<casadi::DM> posterior;
-        try
-        {
-            posterior = arm_time_integration::posterior(utils_service.manip_disturbance_predict,
-                utils_service.manip_disturbance_update, std::vector<casadi::DM>{
-                arm_x_est_, arm_P_est_, estimator_applied_input_, estimator_nominal_parameters_,
-                completed_dt, measurement, arm_Q_ * completed_dt, arm_R_,
-                estimator_completed_lock_mask_, estimator_completed_lock_alpha_,
-                estimator_lower_limits_, estimator_upper_limits_, estimator_completed_contact_});
-            for (const auto &output : posterior)
-                for (const double value : output.nonzeros())
-                    if (!std::isfinite(value)) throw std::runtime_error("nonfinite arm EKF output");
-            for (int i = 0; i < 12; ++i)
-                if (double(posterior.at(1)(i, i)) < 0.0)
-                    throw std::runtime_error("negative arm EKF covariance diagonal");
-        }
-        catch (const std::exception &error)
-        {
+        if (disturbance_estimator_enabled_) {
+            apply_identified_models();
+            casadi::DM measurement = casadi::DM::zeros(8, 1);
+            for (int i = 0; i < 4; ++i)
+            {
+                measurement(i) = hw_joint_struct_[i].current_state_.position;
+                measurement(4 + i) = hw_joint_struct_[i].current_state_.velocity;
+            }
+            std::vector<casadi::DM> posterior;
+            try
+            {
+                posterior = arm_time_integration::posterior(utils_service.manip_disturbance_predict,
+                    utils_service.manip_disturbance_update, std::vector<casadi::DM>{
+                    arm_x_est_, arm_P_est_, estimator_applied_input_, estimator_nominal_parameters_,
+                    completed_dt, measurement, arm_Q_ * completed_dt, arm_R_,
+                    estimator_completed_lock_mask_, estimator_completed_lock_alpha_,
+                    estimator_lower_limits_, estimator_upper_limits_, estimator_completed_contact_});
+                for (const auto &output : posterior)
+                    for (const double value : output.nonzeros())
+                        if (!std::isfinite(value)) throw std::runtime_error("nonfinite arm EKF output");
+                for (int i = 0; i < 12; ++i)
+                    if (double(posterior.at(1)(i, i)) < 0.0)
+                        throw std::runtime_error("negative arm EKF covariance diagonal");
+            }
+            catch (const std::exception &error)
+            {
+                estimator_valid_ = 0.0;
+                RCLCPP_ERROR(rclcpp::get_logger("SimReachSystemMultiInterfaceHardware"),
+                             "Arm disturbance EKF failed at completed step %.0f (dt=%.9g s, lock_alpha=%.9g): %s",
+                             sim_step_, completed_dt, estimator_completed_lock_alpha_, error.what());
+                return hardware_interface::return_type::ERROR;
+            }
+            arm_x_est_ = posterior[0];
+            arm_P_est_ = posterior[1];
+            for (int i = 0; i < 4; ++i)
+            {
+                auto &state = hw_joint_struct_[i].current_state_;
+                state.filtered_position = double(arm_x_est_(i));
+                state.filtered_velocity = double(arm_x_est_(4 + i));
+                state.estimated_acceleration = dense_vector_value(posterior[4], i);
+                state.acceleration = state.estimated_acceleration;
+                estimated_disturbance_[i] = double(arm_x_est_(8 + i));
+                estimator_joint_locked_[i] = double(estimator_completed_lock_mask_(i));
+                estimator_joint_at_limit_[i] = double(estimator_completed_contact_(i));
+                estimator_disturbance_observable_[i] = double(posterior[5](i));
+                disturbance_variance_[i] = double(arm_P_est_(8 + i, 8 + i));
+                for (int j=0;j<4;++j)
+                    disturbance_covariance_[4*i+j]=double(arm_P_est_(8+i,8+j));
+            }
+            estimator_valid_ = 1.0;
+            disturbance_metadata_.update(estimator_completed_time_ns_, arm_Q_, 8);
+        } else {
+            // The kinematic filter has no disturbance observation or covariance.
             estimator_valid_ = 0.0;
-            RCLCPP_ERROR(rclcpp::get_logger("SimReachSystemMultiInterfaceHardware"),
-                         "Arm disturbance EKF failed at completed step %.0f (dt=%.9g s, lock_alpha=%.9g): %s",
-                         sim_step_, completed_dt, estimator_completed_lock_alpha_, error.what());
-            return hardware_interface::return_type::ERROR;
-        }
-        arm_x_est_ = posterior[0];
-        arm_P_est_ = posterior[1];
-        for (int i = 0; i < 4; ++i)
-        {
-            auto &state = hw_joint_struct_[i].current_state_;
-            state.filtered_position = double(arm_x_est_(i));
-            state.filtered_velocity = double(arm_x_est_(4 + i));
-            state.estimated_acceleration = dense_vector_value(posterior[4], i);
-            state.acceleration = state.estimated_acceleration;
-            estimated_disturbance_[i] = double(arm_x_est_(8 + i));
-            estimator_joint_locked_[i] = double(estimator_completed_lock_mask_(i));
-            estimator_joint_at_limit_[i] = double(estimator_completed_contact_(i));
-            estimator_disturbance_observable_[i] = double(posterior[5](i));
-            disturbance_variance_[i] = double(arm_P_est_(8 + i, 8 + i));
-            for (int j=0;j<4;++j)
-                disturbance_covariance_[4*i+j]=double(arm_P_est_(8+i,8+j));
         }
         estimator_step_ = sim_step_;
-        estimator_valid_ = 1.0;
         casadi::DM dt_dm(completed_dt);
 
-        // The gripper has a separate scalar model and retains its existing filter.
-        for (std::size_t i = 4; i < get_hardware_info().joints.size(); ++i)
+        // Default feedback uses the commissioned per-joint kinematic filter for
+        // all five joints. Experimental arm/gripper models remain opt-in.
+        for (std::size_t i = disturbance_estimator_enabled_ ? 4 : 0;
+             i < get_hardware_info().joints.size(); ++i)
         {
             // Pack measurement
             casadi::DM y_k = casadi::DM::zeros(2, 1);
             y_k(0) = hw_joint_struct_[i].current_state_.position;
             y_k(1) = hw_joint_struct_[i].current_state_.velocity;
 
-            if(identification_ack_[3]==1.) {
+            if(disturbance_estimator_enabled_ && i == 4 && identification_ack_[3]==1.) {
                 Eigen::Vector2d measurement(double(y_k(0)),double(y_k(1)));
                 Eigen::Matrix2d R=Eigen::Matrix2d::Zero();
                 for(int j=0;j<2;++j)R(j,j)=double(R_list_[i](j,j));
@@ -1330,7 +1394,9 @@ namespace ros2_control_blue_reach_5
             return hardware_interface::return_type::ERROR;
         }
         arm_next_states = dense_vector(arm_sim.at(0), 10);
-        if (disturbance_receiver_) disturbance_receiver_->completed(injection, delta_seconds);
+        if (disturbance_receiver_) disturbance_receiver_->completed(injection, delta_seconds, {}, {},
+            {hw_joint_struct_[0].current_state_.velocity, hw_joint_struct_[1].current_state_.velocity,
+             hw_joint_struct_[2].current_state_.velocity, hw_joint_struct_[3].current_state_.velocity});
         for (int j = 0; j < 4; ++j)
             estimator_applied_input_(j) = arm_torques[j];
         estimator_completed_lock_mask_ = lock_mask;
@@ -1389,6 +1455,7 @@ namespace ros2_control_blue_reach_5
         }
         identification_sample_.advance(delta_seconds,id_q,id_v,id_tau,id_usable);
         // Publish TFs
+        estimator_completed_time_ns_ = node_frames_interface_ ? node_frames_interface_->now().nanoseconds() : -1;
         sim_step_ += 1.0;
         publishRealtimeTransforms();
 
@@ -1484,6 +1551,41 @@ namespace ros2_control_blue_reach_5
 
     }
 
+
+    void SimReachSystemMultiInterfaceHardware::apply_active_model(const msg::ActiveModel &model)
+    {
+        const bool next_ekf=model.state_estimator=="disturbance_ekf";
+        if(next_ekf!=disturbance_estimator_enabled_) {
+            if(next_ekf) {
+                arm_P_est_=casadi::DM::zeros(12,12);
+                for(int j=0;j<4;++j) {
+                    arm_x_est_(j)=x_est_list_[j](0);arm_x_est_(4+j)=x_est_list_[j](1);
+                    for(int a=0;a<2;++a)for(int b=0;b<2;++b)arm_P_est_(4*a+j,4*b+j)=P_est_list_[j](a,b);
+                }
+            } else {
+                for(int j=0;j<4;++j) {
+                    x_est_list_[j](0)=arm_x_est_(j);x_est_list_[j](1)=arm_x_est_(4+j);x_est_list_[j](2)=0.;
+                    P_est_list_[j]=casadi::DM::eye(3)*.001;
+                    for(int a=0;a<2;++a)for(int b=0;b<2;++b)P_est_list_[j](a,b)=arm_P_est_(4*a+j,4*b+j);
+                }
+            }
+        }
+        for(int j=8;j<12;++j){arm_x_est_(j)=0.;for(int k=0;k<12;++k){arm_P_est_(j,k)=0.;arm_P_est_(k,j)=0.;}arm_P_est_(j,j)=1.;}
+        calibrated_arm_model_.assign(model.arm_parameters.begin(),model.arm_parameters.end());
+        calibrated_gripper_model_.assign(model.gripper_parameters.begin(),model.gripper_parameters.end());
+        estimator_nominal_parameters_=casadi::DM(calibrated_arm_model_);
+        std::copy(calibrated_arm_model_.begin(),calibrated_arm_model_.end(),estimator_model_readback_.begin());
+        std::copy(calibrated_gripper_model_.begin(),calibrated_gripper_model_.end(),gripper_model_readback_.begin());
+        Eigen::Matrix2d gripper_covariance;
+        for(int i=0;i<2;++i)for(int j=0;j<2;++j)gripper_covariance(i,j)=double(P_est_list_[4](i,j));
+        gripper_observer_.handover(Eigen::Vector2d(double(x_est_list_[4](0)),double(x_est_list_[4](1))),
+            gripper_covariance,Eigen::Vector3d(model.gripper_parameters.data()));
+        identification_ack_={model.arm_calibrated?1.:0.,double(model.revision),identification_sample_.time,
+                             model.gripper_calibrated?1.:0.,double(model.revision),identification_sample_.time};
+        disturbance_estimator_enabled_=next_ekf;
+        pending_identified_models_.fill(std::nullopt);
+        estimated_disturbance_.fill(0.);estimator_valid_=0.;disturbance_metadata_.reset();
+    }
 } // namespace ros2_control_blue_reach_5
 
 #include "pluginlib/class_list_macros.hpp"

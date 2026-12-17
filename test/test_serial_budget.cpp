@@ -136,14 +136,26 @@ TEST(SerialTrace, SeparatesRequestsFromReceptionAndCallbackCompletion)
   SerialTrace trace;
   trace.record(3, PacketId::PacketID_VELOCITY, SerialTrace::Stage::requested, 1000000);
   auto report=trace.report(11000000);
-  EXPECT_NE(report.find("device=3/velocity request_written_count=1 age_ms=10"), std::string::npos);
+  EXPECT_NE(report.find("device=3/velocity observation="
+    "requests_written_without_recent_decoded_reply request_written_count=1 age_ms=10"),
+    std::string::npos);
   EXPECT_NE(report.find("decoded_count=0 age_ms=-1"), std::string::npos);
   trace.record(3, PacketId::PacketID_VELOCITY, SerialTrace::Stage::decoded, 2000000);
   report=trace.report(11000000);
+  EXPECT_NE(report.find("device=3/velocity observation=decoded_without_recent_callback"),
+    std::string::npos);
   EXPECT_NE(report.find("decoded_count=1 age_ms=9"), std::string::npos);
   EXPECT_NE(report.find("callback_done_count=0 age_ms=-1"), std::string::npos);
   trace.record(3, PacketId::PacketID_VELOCITY, SerialTrace::Stage::dispatched, 3000000);
-  EXPECT_NE(trace.report(11000000).find("callback_done_count=1 age_ms=8"), std::string::npos);
+  report=trace.report(11000000);
+  EXPECT_NE(report.find("device=3/velocity observation=callback_recent"), std::string::npos);
+  EXPECT_NE(report.find("callback_done_count=1 age_ms=8"), std::string::npos);
+  report=trace.report(504000000);
+  EXPECT_NE(report.find("device=3/velocity observation=no_recent_request_or_decoded_reply"),
+    std::string::npos);
+  EXPECT_NE(report.find("request_written_count=1 age_ms=503"), std::string::npos);
+  EXPECT_NE(report.find("decoded_count=1 age_ms=502"), std::string::npos);
+  EXPECT_NE(report.find("callback_done_count=1 age_ms=501"), std::string::npos);
 }
 
 TEST(SerialTrace, DoesNotLetOneDeviceRefreshAnother)

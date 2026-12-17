@@ -1,3 +1,5 @@
+#include "ros2_control_blue_reach_5/calibration_admission.hpp"
+#include "ros2_control_blue_reach_5/dynamics_validation.hpp"
 // Copyright (C) 2024 Edward Morgan
 //
 // This program is free software: you can redistribute it and/or modify
@@ -14,6 +16,7 @@
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 #include "ros2_control_blue_reach_5/sim_vehicle_system_multi_interface.hpp"
+#include "ros2_control_blue_reach_5/kinematic_vehicle_filter.hpp"
 
 #include <chrono>
 #include <Eigen/Cholesky>
@@ -46,12 +49,6 @@ namespace ros2_control_blue_reach_5
                 0.06, -0.06, 0.06, -0.06, -0.218, -0.218, 0.218, 0.218,
                 0.06, 0.06, -0.06, -0.06, 0.12, -0.12, 0.12, -0.12,
                 -0.1888, 0.1888, 0.1888, -0.1888, 0.0, 0.0, 0.0, 0.0};
-        }
-
-        bool valid_thrust_configuration_matrix(const std::array<double, 48> &matrix)
-        {
-            return std::any_of(matrix.begin(), matrix.end(), [](const double value)
-                               { return std::abs(value) > 1.0e-12; });
         }
 
         DM thrust_configuration_dm(const std::array<double, 48> &matrix)
@@ -206,16 +203,19 @@ namespace ros2_control_blue_reach_5
     {
         x_est_ = casadi::DM::zeros(18, 1);
         P_est_ = casadi::DM::eye(18) * 0.001;
-        for (int i = 12; i < 18; ++i) P_est_(i, i) = 1.0;
+        if (use_disturbance_ekf_)
+            for (int i = 12; i < 18; ++i) P_est_(i, i) = 1.0;
+        disturbance_covariance_.fill(0.0);
         estimated_disturbance_.fill(0.0);
         estimator_applied_input_ = casadi::DM::zeros(6, 1);
         estimator_step_ = 0.0;
+        disturbance_metadata_.reset();
         estimator_completed_dt_ = 0.0;
         estimator_valid_ = 0.0;
         for (std::size_t i = 0; i < 18; ++i)
         {
             P_diag_[i] = double(P_est_(i, i));
-            if (i >= 12) for (int j=0;j<6;++j)
+            if (use_disturbance_ekf_ && i >= 12) for (int j=0;j<6;++j)
                 disturbance_covariance_[6*(i-12)+j]=double(P_est_(i,12+j));
         }
         restore_nominal_estimator_model();
@@ -225,15 +225,16 @@ namespace ros2_control_blue_reach_5
 
     void SimVehicleSystemMultiInterfaceHardware::restore_nominal_estimator_model()
     {
-        noise_adaptation_.reset(Q_);
+        if (use_disturbance_ekf_) noise_adaptation_.reset(use_disturbance_ekf_ ? Q_ : ekf_process_covariance_);
         ++evaluation_reset_sequence_;
-        const auto parameters = pack_vehicle_dynamics(default_vehicle_dynamics());
+        const auto parameters = calibrated_estimator_parameters_.empty() ?
+            pack_vehicle_dynamics(default_vehicle_dynamics()) : calibrated_estimator_parameters_;
         estimator_nominal_parameters_ = casadi::DM(parameters);
         std::copy(parameters.begin(), parameters.end(), estimator_model_readback_.begin());
         estimator_model_retained_ = 0.;
         estimator_model_epoch_ = estimator_model_accepted_time_ = -1.;
         estimator_model_net_weight_only_ = false;
-        for (int i = 12; i < 18; ++i) {
+        for (int i = 12; use_disturbance_ekf_ && i < 18; ++i) {
             x_est_(i) = 0.;
             for (int j = 0; j < 18; ++j) P_est_(i,j) = P_est_(j,i) = 0.;
             P_est_(i,i) = 1.;
@@ -243,6 +244,7 @@ namespace ros2_control_blue_reach_5
 
     void SimVehicleSystemMultiInterfaceHardware::receive_retained_model(const Identification &m)
     {
+        return; // Only explicit active-model transactions may change the observer model.
         std::lock_guard<std::mutex> lock(simulation_state_mutex_);
         const auto stamp = rclcpp::Time(m.stamp);
         const double age = (node_topics_interface_->now() - stamp).seconds();
@@ -267,6 +269,9 @@ namespace ros2_control_blue_reach_5
 
     void SimVehicleSystemMultiInterfaceHardware::apply_retained_model()
     {
+        return; // Only registry commits update the active observer model.
+
+        if (!use_disturbance_ekf_) return;
         // Net weight is sufficient only in the identified submerged/surface regime.
         const bool above_water = hw_vehicle_struct.depth_from_pressure2 < 0. || double(x_est_(2)) < 0.;
         if (estimator_model_net_weight_only_ && above_water) restore_nominal_estimator_model();
@@ -306,8 +311,8 @@ namespace ros2_control_blue_reach_5
         x_est_(9) = state.p;
         x_est_(10) = state.q;
         x_est_(11) = state.r;
-        // Simulator reset supplies the initial navigation prior, never a wrench prior.
-        // Disturbance states start at zero regardless of the requested plant wrench.
+        // Reset supplies the explicit initial navigation prior. Neither filter
+        // receives a plant wrench/acceleration prior in its final six states.
     }
 
     void SimVehicleSystemMultiInterfaceHardware::seed_vehicle_sensor_state_from_state(
@@ -514,6 +519,7 @@ namespace ros2_control_blue_reach_5
         dynamics_readback_service_.reset();
         static_tf_broadcaster_.reset();
         executor_.reset();
+        active_model_endpoint_.stop();
         node_topics_interface_.reset();
     }
 
@@ -533,18 +539,41 @@ namespace ros2_control_blue_reach_5
         // Print the CasADi version
         std::string casadi_version = CasadiMeta::version();
         RCLCPP_INFO(rclcpp::get_logger("SimVehicleSystemMultiInterfaceHardware"), "CasADi computer from vehicle system: %s", casadi_version.c_str());
-        RCLCPP_INFO(rclcpp::get_logger("SimVehicleSystemMultiInterfaceHardware"), "Testing casadi ready for operations");
 
         // Use CasADi's "external" to load the compiled functions
-        utils_service.usage_cplusplus_checks("test", "libtest.so", "vehicle");
         utils_service.vehicle_dynamics = utils_service.load_casadi_fun("Vnext_reg", "libUV_xnext.so");
         utils_service.genForces2propThrust = utils_service.load_casadi_fun("F_thrusters", "libF_thrust.so");
         utils_service.thrust2rads = utils_service.load_casadi_fun("thrusts_to_rads", "libTHRUST_RAD.so");
+        const auto selection = get_hardware_info().hardware_parameters.find("state_estimator");
+        const std::string estimator = selection == get_hardware_info().hardware_parameters.end()
+            ? "kinematic_kalman" : selection->second;
+        if (estimator != "kinematic_kalman" && estimator != "disturbance_ekf") {
+            RCLCPP_ERROR(rclcpp::get_logger("SimVehicleSystemMultiInterfaceHardware"),
+                "Unknown state_estimator: %s", estimator.c_str());
+            return hardware_interface::CallbackReturn::ERROR;
+        }
+        calibrated_estimator_parameters_.clear();
+        use_disturbance_ekf_ = estimator == "disturbance_ekf";
+        if(use_disturbance_ekf_) {
+            try { calibrated_estimator_parameters_=uvms::calibration::vehicle(get_hardware_info().hardware_parameters); }
+            catch(const std::exception &error) {
+                RCLCPP_ERROR(rclcpp::get_logger("VehicleCalibration"),"%s",error.what());
+                return hardware_interface::CallbackReturn::ERROR;
+            }
+        }
+
         utils_service.uv_Exkalman_update = utils_service.load_casadi_fun("disturbance_ekf_update", "libdisturbanceEKF_next.so");
         estimator_predict_ = utils_service.load_casadi_fun("disturbance_ekf_predict", "libdisturbanceEKF_next.so");
         estimator_covariance_predict_ = utils_service.load_casadi_fun("disturbance_ekf_predict_covariance", "libdisturbanceEKF_next.so");
         estimator_correct_ = utils_service.load_casadi_fun("disturbance_ekf_correct", "libdisturbanceEKF_next.so");
         sensor_correct_ = utils_service.load_casadi_fun("disturbance_ekf_sensor_correct", "libdisturbanceEKF_next.so");
+            kinematic_update_ = make_kinematic_vehicle_filter();
+            kinematic_gyro_correct_ = make_kinematic_gyro_correction();
+        RCLCPP_INFO(rclcpp::get_logger("SimVehicleSystemMultiInterfaceHardware"),
+            "Vehicle state estimator: %s%s", estimator.c_str(),
+            use_disturbance_ekf_ ? " (experimental, explicitly enabled)" : " (previous kinematic filter)");
+        // This function synthesizes physical IMU samples from the plant. It is
+        // not an observer update and is needed with either feedback filter.
         physical_sensor_model_ = utils_service.load_casadi_fun("vehicle_sensor_model", "libdisturbanceEKF_next.so");
         utils_service.pwm_to_thrusts = utils_service.load_casadi_fun("pwm_to_thrusts", "libPWM_THRUST.so");
         utils_service.thruster_f2body_f = utils_service.load_casadi_fun("F_thruster_body", "libF_thruster_body.so");
@@ -597,8 +626,10 @@ namespace ros2_control_blue_reach_5
             use_pwm_str == "true" || use_pwm_str == "True" || use_pwm_str == "1";
         const auto default_dynamics = default_vehicle_dynamics();
         vehicle_parameters_new = to_dm_vector(pack_vehicle_dynamics(default_dynamics));
-        estimator_nominal_parameters_ = casadi::DM(pack_vehicle_dynamics(default_dynamics));
-        const auto estimator_model = pack_vehicle_dynamics(default_dynamics);
+        estimator_nominal_parameters_ = casadi::DM(calibrated_estimator_parameters_.empty() ?
+            pack_vehicle_dynamics(default_dynamics) : calibrated_estimator_parameters_);
+        const auto estimator_model = calibrated_estimator_parameters_.empty() ?
+            pack_vehicle_dynamics(default_dynamics) : calibrated_estimator_parameters_;
         std::copy(estimator_model.begin(), estimator_model.end(), estimator_model_readback_.begin());
         thrust_configuration_matrix_ = default_dynamics.thrust_configuration_matrix;
 
@@ -711,11 +742,11 @@ namespace ros2_control_blue_reach_5
         for (const hardware_interface::ComponentInfo &gpio : get_hardware_info().gpios)
         {
             // Includes simulation step metadata and disturbance estimator diagnostics.
-            if (gpio.state_interfaces.size() != 227)
+            if (gpio.state_interfaces.size() != 268)
             {
                 RCLCPP_FATAL(
                     rclcpp::get_logger("SimVehicleSystemMultiInterfaceHardware"),
-                    "GPIO '%s'has %zu state interfaces. 227 expected.", gpio.name.c_str(),
+                    "GPIO '%s'has %zu state interfaces. 268 expected.", gpio.name.c_str(),
                     gpio.state_interfaces.size());
                 return hardware_interface::CallbackReturn::ERROR;
             }
@@ -744,6 +775,7 @@ namespace ros2_control_blue_reach_5
             // Initialize node
             node_topics_interface_ = std::make_shared<rclcpp::Node>(system_name + "_topics_interface");
             configure_estimator_noise();
+            active_model_endpoint_.start(node_topics_interface_,hw_vehicle_struct.robot_prefix,false,false);
             retained_model_subscription_ = node_topics_interface_->create_subscription<Identification>(
                 "/vehicle_identification/" + hw_vehicle_struct.robot_prefix + "IOs/candidate", 10,
                 [this](Identification::ConstSharedPtr m) { receive_retained_model(*m); });
@@ -840,12 +872,13 @@ namespace ros2_control_blue_reach_5
                 response->message = "pause_dynamics requires hold_commands";
                 return;
             }
-            if (request->set_vehicle_dynamics &&
-                !valid_thrust_configuration_matrix(request->vehicle_dynamics.thrust_configuration_matrix))
-            {
-                response->success = false;
-                response->message = "vehicle_dynamics.thrust_configuration_matrix must contain a nonzero 6x8 row-major matrix";
-                return;
+            if (request->set_vehicle_dynamics) {
+                const auto error = validate_vehicle_dynamics(request->vehicle_dynamics);
+                if (!error.empty()) {
+                    response->success = false;
+                    response->message = error;
+                    return;
+                }
             }
             std::unique_lock<std::mutex> request_lock(reset_request_mutex_);
             pending_reset_request_ = *request;
@@ -965,15 +998,17 @@ namespace ros2_control_blue_reach_5
                     response->message = "set_vehicle_dynamics must be true";
                     return;
                 }
-                if (!valid_thrust_configuration_matrix(request->vehicle.thrust_configuration_matrix))
-                {
+                const auto error = validate_vehicle_dynamics(request->vehicle);
+                if (!error.empty()) {
                     response->success = false;
-                    response->message = "vehicle.thrust_configuration_matrix must contain a nonzero 6x8 row-major matrix";
+                    response->message = error;
                     return;
                 }
+                auto parameters = to_dm_vector(pack_vehicle_dynamics(request->vehicle));
                 std::lock_guard<std::mutex> lock(simulation_state_mutex_);
                 use_coupled_dynamics_ = request->use_coupled_dynamics;
-                vehicle_parameters_new = to_dm_vector(pack_vehicle_dynamics(request->vehicle));
+                vehicle_parameters_new = std::move(parameters);
+                identification_sample_.reset();
                 thrust_configuration_matrix_ = request->vehicle.thrust_configuration_matrix;
                 response->success = true;
                 response->message = "updated simulated vehicle dynamics parameters";
@@ -1103,6 +1138,7 @@ namespace ros2_control_blue_reach_5
             get_hardware_info().gpios[0].name, "sim_step", &sim_step_));
         state_interfaces.emplace_back(hardware_interface::StateInterface(
             get_hardware_info().gpios[0].name, "sim_generation", &sim_generation_));
+        state_interfaces.emplace_back(get_hardware_info().gpios[0].name, "dynamics_time", &sensor_elapsed_);
         state_interfaces.emplace_back(get_hardware_info().gpios[0].name, "estimator_model_retained", &estimator_model_retained_);
         state_interfaces.emplace_back(get_hardware_info().gpios[0].name, "estimator_model_epoch", &estimator_model_epoch_);
         state_interfaces.emplace_back(get_hardware_info().gpios[0].name, "estimator_model_accepted_time", &estimator_model_accepted_time_);
@@ -1285,7 +1321,7 @@ namespace ros2_control_blue_reach_5
                 &estimated_disturbance_[i]));
             state_interfaces.emplace_back(hardware_interface::StateInterface(
                 get_hardware_info().gpios[0].name, "estimated_disturbance.variance." + wrench_axes[i],
-                &P_diag_[12 + i]));
+                &disturbance_covariance_[7*i]));
         }
         state_interfaces.emplace_back(hardware_interface::StateInterface(
             get_hardware_info().gpios[0].name, "estimator_step", &estimator_step_));
@@ -1303,6 +1339,7 @@ namespace ros2_control_blue_reach_5
             state_interfaces.emplace_back(get_hardware_info().gpios[0].name,
                 "estimated_disturbance.covariance."+std::to_string(i)+"."+std::to_string(j),
                 &disturbance_covariance_[6*i+j]);
+        disturbance_metadata_.export_interfaces(get_hardware_info().gpios[0].name, state_interfaces);
         state_interfaces.emplace_back(get_hardware_info().gpios[0].name,
             "sensor_noise_enabled", &sensor_noise_enabled_);
         // Posterior model acceleration; keep physical/raw acceleration separately.
@@ -1439,7 +1476,7 @@ namespace ros2_control_blue_reach_5
     hardware_interface::CallbackReturn SimVehicleSystemMultiInterfaceHardware::on_deactivate(
         const rclcpp_lifecycle::State & /*previous_state*/)
     {
-        noise_adaptation_.reset(Q_);
+        noise_adaptation_.reset(use_disturbance_ekf_ ? Q_ : ekf_process_covariance_);
         RCLCPP_INFO(
             rclcpp::get_logger("SimVehicleSystemMultiInterfaceHardware"), "Deactivating... please wait...");
         RCLCPP_INFO(rclcpp::get_logger("SimVehicleSystemMultiInterfaceHardware"), "Successfully deactivated!");
@@ -1560,6 +1597,11 @@ namespace ros2_control_blue_reach_5
             [](double v){return !std::isfinite(v)||v<=0.;}))
             throw std::invalid_argument("raw_imu_measurement_variances requires six finite positive variances");
         for(int i=0;i<6;++i) sensor_R_(7+i,7+i)=raw_variances[i];
+        ekf_process_covariance_=Q_;ekf_measurement_covariance_=R_;
+        if (!use_disturbance_ekf_) {
+            Q_ = kinematic_vehicle_process_covariance();
+            R_ = kinematic_vehicle_measurement_covariance();
+        }
     }
 
     std::array<double, 7> SimVehicleSystemMultiInterfaceHardware::sample_vehicle_measurements(
@@ -1607,6 +1649,7 @@ namespace ros2_control_blue_reach_5
         const rclcpp::Time & /*time*/, const rclcpp::Duration &period)
     {
         std::lock_guard<std::mutex> lock(simulation_state_mutex_);
+        active_model_endpoint_.apply_pending([this](const msg::ActiveModel &m){apply_active_model(m);});
         delta_seconds = period.seconds();
         apply_pending_reset_request();
         // Each measurement belongs to the last completed write, not this read period.
@@ -1631,14 +1674,16 @@ namespace ros2_control_blue_reach_5
         if (sim_step_ != estimator_step_ + 1.0 ||
             !std::isfinite(completed_dt) || completed_dt <= 0.0)
         {
-            noise_adaptation_.before_prediction(Q_, false);
+            if (use_disturbance_ekf_) noise_adaptation_.before_prediction(Q_, false);
             estimator_valid_ = 0.0;
             RCLCPP_ERROR(rclcpp::get_logger("SimVehicleSystemMultiInterfaceHardware"),
-                         "Disturbance EKF lost completed-step synchronization; reset required");
+                         "Vehicle filter lost completed-step synchronization; reset required");
             return hardware_interface::return_type::ERROR;
         }
-        apply_retained_model();
-        noise_adaptation_.before_prediction(Q_, true);
+        if (use_disturbance_ekf_) {
+            apply_retained_model();
+            noise_adaptation_.before_prediction(Q_, true);
+        }
         const auto raw_measurement = casadi::DM(std::vector<double>(raw_imu_measurement_.begin(),raw_imu_measurement_.end()));
         const auto y_sensor = casadi::DM::vertcat({y_k, raw_measurement});
         const auto sensor_mask = casadi::DM::vertcat({
@@ -1650,6 +1695,25 @@ namespace ros2_control_blue_reach_5
         std::vector<casadi::DM> state_est;
         try
         {
+            if (!use_disturbance_ekf_) {
+                auto observation = y_k;
+                observation(0) = double(y_k(0)) - sensor_mounts_.pressure_depth_offset(
+                    Eigen::Vector3d(double(y_k(1)),double(y_k(2)),double(y_k(3))));
+                const Eigen::Vector3d omega(raw_imu_measurement_[0],raw_imu_measurement_[1],raw_imu_measurement_[2]);
+                const auto lever_velocity = sensor_mounts_.dvl_lever_velocity(omega);
+                for (int i=0;i<3;++i) observation(4+i)=double(observation(4+i))-lever_velocity[i];
+                auto next = kinematic_update_(std::vector<casadi::DM>{
+                    x_est_,P_est_,completed_dt,observation,Q_,R_,
+                    casadi::DM(std::vector<double>(sensor_new_.begin(),sensor_new_.end()))});
+                if(!kinematic_gyro_correct_.is_null() &&
+                   std::any_of(raw_imu_new_.begin(),raw_imu_new_.begin()+3,[](double fresh){return fresh==1.;})) {
+                    next=kinematic_gyro_correct_(std::vector<casadi::DM>{next[0],next[1],
+                        raw_measurement(casadi::Slice(0,3)),
+                        sensor_R_(casadi::Slice(7,10),casadi::Slice(7,10)),
+                        casadi::DM(std::vector<double>(raw_imu_new_.begin(),raw_imu_new_.begin()+3))});
+                }
+                state_est={next[0],next[1],casadi::DM(),casadi::DM(),next[0](casadi::Slice(12,18))};
+            } else {
             const auto prediction = casadi_reach_alpha_5::predict_disturbance_covariance(
                 estimator_covariance_predict_, x_est_, P_est_, estimator_applied_input_,
                 estimator_nominal_parameters_, completed_dt, Q_);
@@ -1670,16 +1734,20 @@ namespace ros2_control_blue_reach_5
                     if (!std::isfinite(value)) throw std::runtime_error("nonfinite EKF output");
             noise_adaptation_.after_correction(prediction, corrected, completed_dt,
                 static_cast<uint64_t>(sim_step_));
+            }
+            for (const auto &output : state_est)
+                for (const double value : output.nonzeros())
+                    if (!std::isfinite(value)) throw std::runtime_error("nonfinite vehicle filter output");
         }
         catch (const std::exception &error)
         {
-            noise_adaptation_.before_prediction(Q_, false);
+            if (use_disturbance_ekf_) noise_adaptation_.before_prediction(Q_, false);
             estimator_valid_ = 0.0;
             RCLCPP_ERROR(rclcpp::get_logger("SimVehicleSystemMultiInterfaceHardware"),
-                         "Disturbance EKF failed: %s", error.what());
+                         "Vehicle filter failed: %s", error.what());
             return hardware_interface::return_type::ERROR;
         }
-        if (evaluation_trace_pub_) {
+        if (evaluation_trace_pub_ && use_disturbance_ekf_) {
             std_msgs::msg::Float64MultiArray trace;
             trace.data = {node_topics_interface_->now().seconds(), hw_vehicle_struct.sim_time,
                           sim_generation_, sim_step_, completed_dt, evaluation_reset_sequence_,
@@ -1708,7 +1776,8 @@ namespace ros2_control_blue_reach_5
             evaluation_trace_pub_->publish(trace);
         }
         estimator_step_ = sim_step_;
-        estimator_valid_ = 1.0;
+        estimator_valid_ = use_disturbance_ekf_ ? 1.0 : 0.0;
+        if (use_disturbance_ekf_) disturbance_metadata_.update(estimator_completed_time_ns_, Q_, 12);
 
         // Extract result
         x_est_ = state_est[0];
@@ -1716,7 +1785,7 @@ namespace ros2_control_blue_reach_5
         for (std::size_t i = 0; i < 18; ++i)
         {
             P_diag_[i] = double(P_est_(i, i));
-            if (i >= 12) for (int j=0;j<6;++j)
+            if (use_disturbance_ekf_ && i >= 12) for (int j=0;j<6;++j)
                 disturbance_covariance_[6*(i-12)+j]=double(P_est_(i,12+j));
         }
 
@@ -1734,7 +1803,7 @@ namespace ros2_control_blue_reach_5
         hw_vehicle_struct.estimate_state_.p = x_est_v[9];
         hw_vehicle_struct.estimate_state_.q = x_est_v[10];
         hw_vehicle_struct.estimate_state_.r = x_est_v[11];
-        for (int i = 0; i < 6; ++i) estimated_disturbance_[i] = x_est_v[12 + i];
+        for (int i = 0; i < 6; ++i) estimated_disturbance_[i] = use_disturbance_ekf_ ? x_est_v[12 + i] : 0.0;
         const auto acceleration = dense_vector(state_est[4], 6);
         hw_vehicle_struct.estimate_state_.du = acceleration[0];
         hw_vehicle_struct.estimate_state_.dv = acceleration[1];
@@ -1929,7 +1998,8 @@ namespace ros2_control_blue_reach_5
         vehicle_simulate_argument = {uv_state, uv_input, vehicle_parameters_new, delta_seconds, arm_base_f_ext};
         vehicle_sim = utils_service.vehicle_dynamics(vehicle_simulate_argument);
         vehicle_next_states = dense_vector(vehicle_sim.at(0), 12);
-        if (disturbance_receiver_) disturbance_receiver_->completed(injection, delta_seconds, contact_only);
+        if (disturbance_receiver_) disturbance_receiver_->completed(injection, delta_seconds, contact_only,
+            {surge, sway, heave, roll_rate, pitch_rate, yaw_rate});
         // Only actuator effort enters the estimator; external wrench stays plant-only.
         for (int i = 0; i < 6; ++i) estimator_applied_input_(i) = uv_input[i];
 
@@ -2005,7 +2075,12 @@ namespace ros2_control_blue_reach_5
             hw_vehicle_struct.current_state_.Fx, hw_vehicle_struct.current_state_.Fy,
             hw_vehicle_struct.current_state_.Fz, hw_vehicle_struct.current_state_.Tx,
             hw_vehicle_struct.current_state_.Ty, hw_vehicle_struct.current_state_.Tz};
-        if(identification_sample_.advance(delta_seconds,identification_wrench) &&
+        std::array<double,6> identification_current{};
+        for(int i=0;i<6;++i) identification_current[i]=double(vehicle_parameters_new.at(27+i).scalar());
+        const bool identification_supported=uvms::identification::simulation_qualified(
+            use_coupled_dynamics_,hw_vehicle_struct.use_pwm,vehicle_next_states[2],
+            identification_current,wrench_copy);
+        if(identification_sample_.advance(delta_seconds,identification_wrench,identification_supported) &&
            std::all_of(sensor_new_.begin(),sensor_new_.end(),[](double fresh){return fresh==1.;})) {
             const Eigen::Vector3d omega(raw_imu_measurement_[0],raw_imu_measurement_[1],raw_imu_measurement_[2]);
             const Eigen::Vector3d velocity = Eigen::Vector3d(measurement[4],measurement[5],measurement[6]) -
@@ -2020,6 +2095,7 @@ namespace ros2_control_blue_reach_5
         hw_vehicle_struct.sim_period = delta_seconds;
 
         estimator_completed_dt_ = delta_seconds;
+        estimator_completed_time_ns_ = node_topics_interface_ ? node_topics_interface_->now().nanoseconds() : -1;
         sim_step_ += 1.0;
         auto cam_msg_ptr_ptr = camera_mount_pitch_msg_buffer_.readFromRT();
         if (cam_msg_ptr_ptr && *cam_msg_ptr_ptr)
@@ -2143,6 +2219,22 @@ namespace ros2_control_blue_reach_5
         }
     }
 
+
+    void SimVehicleSystemMultiInterfaceHardware::apply_active_model(const msg::ActiveModel &model)
+    {
+        const bool next_ekf=model.state_estimator=="disturbance_ekf";
+        calibrated_estimator_parameters_.assign(model.vehicle_parameters.begin(),model.vehicle_parameters.end());
+        estimator_nominal_parameters_=casadi::DM(calibrated_estimator_parameters_);
+        std::copy(calibrated_estimator_parameters_.begin(),calibrated_estimator_parameters_.end(),estimator_model_readback_.begin());
+        handover_vehicle_model(use_disturbance_ekf_,next_ekf,x_est_,P_est_);
+        use_disturbance_ekf_=next_ekf;
+        Q_=next_ekf?ekf_process_covariance_:kinematic_vehicle_process_covariance();
+        R_=next_ekf?ekf_measurement_covariance_:kinematic_vehicle_measurement_covariance();
+        noise_adaptation_.reset(use_disturbance_ekf_ ? Q_ : ekf_process_covariance_);
+        estimated_disturbance_.fill(0.);estimator_valid_=0.;
+        disturbance_metadata_.reset();
+        pending_retained_model_.reset();
+    }
 } // namespace ros2_control_blue_reach_5
 
 #include "pluginlib/class_list_macros.hpp"

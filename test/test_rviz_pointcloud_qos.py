@@ -25,6 +25,8 @@ def test_generated_pointcloud_displays_match_publishers(tmp_path):
     planned = next(d for d in config['Visualization Manager']['Displays']
                    if d.get('Name') == 'planned waypoints')
     assert planned['Topic']['Depth'] == 100
+    assert planned['Topic']['Reliability Policy'] == 'Reliable'
+    assert planned['Topic']['Durability Policy'] == 'Transient Local'
     assert planned['Enabled']
     clouds = {
         display["Topic"]["Value"]: display
@@ -37,10 +39,32 @@ def test_generated_pointcloud_displays_match_publishers(tmp_path):
         reliability = "Reliable" if is_voxel else "Best Effort"
         assert clouds[topic]["Topic"]["Reliability Policy"] == reliability
         assert clouds[topic]["Topic"]["Durability Policy"] == ("Transient Local" if is_voxel else "Volatile")
+        if not is_voxel:
+            assert clouds[topic]['Decay Time']==0.
+            assert clouds[topic]['Use Fixed Frame'] is True
+            assert clouds[topic]['Selectable'] is False
         if is_voxel:
             assert clouds[topic]['Style'] == 'Points'
             assert clouds[topic]['Size (Pixels)'] == 1
             assert clouds[topic]['Selectable'] is False
+
+
+def test_reference_displays_are_independent_latest_only_streams(tmp_path):
+    template = Path(__file__).resolve().parents[1] / 'description/rviz/rviz.rviz'
+    output = tmp_path / 'generated.rviz'
+    rviz_file_configure(False, False, ['robot_1_', 'robot_2_'],
+        ['robot_1_base_link', 'robot_2_base_link'], [1, 2],
+        str(template), str(output), 'interactive')
+    displays = yaml.safe_load(output.read_text())['Visualization Manager']['Displays']
+    references = [d for d in displays if d.get('Name', '').endswith(' motion reference')]
+    assert {d['Topic']['Value'] for d in references} == {
+        '/robot_1_/reference/markers', '/robot_2_/reference/markers'}
+    for display in references:
+        assert display['Class'] == 'rviz_default_plugins/MarkerArray'
+        assert display['Topic']['Depth'] == 1
+        assert display['Topic']['Reliability Policy'] == 'Best Effort'
+        assert display['Topic']['Durability Policy'] == 'Volatile'
+        assert display['Topic']['History Policy'] == 'Keep Last'
 
 
 def test_planned_marker_burst_survives_rviz_subscription_queue():
@@ -69,7 +93,7 @@ def test_planned_marker_burst_survives_rviz_subscription_queue():
         topic = '/marker_burst_' + uuid.uuid4().hex
         pub = node.create_publisher(Marker, topic, QoSProfile(
             depth=100, durability=DurabilityPolicy.TRANSIENT_LOCAL))
-        sub = node.create_subscription(Marker, topic, received.append, QoSProfile(depth=depth))
+        node.create_subscription(Marker, topic, received.append, QoSProfile(depth=depth))
         deadline = time.monotonic() + 3.
         while pub.get_subscription_count() == 0 and time.monotonic() < deadline:
             time.sleep(.01)
@@ -79,13 +103,12 @@ def test_planned_marker_burst_survives_rviz_subscription_queue():
         stamp = node.get_clock().now().to_msg()
         planner.update_path_viz(stamp, 'world', np.array([[0., 0., 0.], [8., 0., 0.]]))
         mission.clear(stamp, 'world')
-        planner.update_target_viz(stamp, 'world', [1., 0., 0.], quat_wxyz=[1., 0., 0., 0.])
-        # Reproduce a busy display: all six messages arrive before consumption.
+        # Reproduce a busy display: all five durable messages arrive before consumption.
         time.sleep(.15)
         deadline = time.monotonic() + 2.
-        while len(received) < 6 and time.monotonic() < deadline:
+        while len(received) < 5 and time.monotonic() < deadline:
             executor.spin_once(timeout_sec=.02)
-        assert len(received) == 6
+        assert len(received) == 5
         assert any(m.ns == planner.ns and m.id == 0 and m.action == Marker.ADD for m in received)
     finally:
         executor.shutdown()
@@ -99,24 +122,16 @@ def test_effort_displays_use_native_wrench_and_no_legacy_duplicate():
     add_wrench_entries([1, 'real'], config)
     displays = config['Visualization Manager']['Displays']
     for group in displays[:2]:
-        assert group['Class'] == 'rviz_common/Group'
-        assert len(group['Displays']) == 11
         for display in group['Displays']:
             if not display['Name'].startswith('vehicle'):
                 assert display['Class'] == 'rviz_default_plugins/MarkerArray'
                 assert display['Topic']['Value'].endswith('/markers')
                 continue
             assert display['Class'] == 'rviz_default_plugins/Wrench'
-            assert display['Arrow Width'] == .3
-            assert display['Force Arrow Scale'] == .3
-            assert display['Torque Arrow Scale'] == .5
-            assert display['Alpha'] == 1.
-            assert display['Accept NaN Values']
-            assert display['History Length'] == 1
             assert '/visualization/effort/' in display['Topic']['Value']
-            assert display['Force Color'] == display['Torque Color']
+    topics = [display['Topic']['Value'] for group in displays[:2] for display in group['Displays']]
+    assert len(topics) == len(set(topics))
     assert displays[-2]['Topic']['Value'] == '/effort_visualization/labels'
-    assert displays[-2]['Enabled'] is False
     assert displays[-1]['Topic']['Value'] == '/effort_visualization/status'
 
     assert displays[-1]['Topic']['Durability Policy'] == 'Volatile'

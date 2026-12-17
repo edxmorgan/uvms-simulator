@@ -84,8 +84,25 @@ Ruckig, and simulated camera rendering:
 
 .. code-block:: shell
 
-   python3 -m pip install pyPS4Controller pynput scipy casadi==3.7.2 ruckig \
+   python3 -m pip install pyPS4Controller pynput scipy casadi==3.7.2 \
        python-fcl trimesh pycollada pyvista open3d
+
+Build Ruckig with its cloud client disabled. The generator uses local
+point-to-point calculations, including for multi-segment planner paths. This
+also prevents an accidental intermediate-waypoint request from sending data to
+Ruckig's service. Version 0.15.3 requires the older build backend below; it is a
+build dependency, not part of the control runtime.
+
+.. code-block:: shell
+
+   python3 -m pip install 'scikit-build-core<0.10' nanobind
+   python3 -m pip install --no-build-isolation --no-binary=ruckig \
+       -Ccmake.define.BUILD_CLOUD_CLIENT=OFF \
+       -Ccmake.define.BUILD_TESTS=OFF -Ccmake.define.BUILD_EXAMPLES=OFF ruckig==0.15.3
+
+PlotJuggler launches with telemetry disabled. In its Preferences, disable
+``check updates on startup`` to avoid Internet update checks. Its marketplace
+and manual update actions can still access external services when requested.
 
 For optional training dependencies, see :doc:`rl_training`.
 

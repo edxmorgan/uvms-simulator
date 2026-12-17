@@ -351,3 +351,74 @@ TEST(IdentificationRetention, CandidateResidualsDescribeThePublishedCurrentWindo
   ASSERT_TRUE(result.candidate);
   for(int axis=0;axis<6;++axis)EXPECT_NEAR(result.candidate->residual_rms[axis],2.,1e-12);
 }
+
+TEST(HardwareIdentification, SimulationRegimeInvalidatesTheWholeInputSupport) {
+  std::array<double,6> zero{}, current{}, external{};
+  EXPECT_TRUE(vi::simulation_qualified(false,false,2.,zero,zero));
+  current[0]=.1; external[3]=.1;
+  EXPECT_FALSE(vi::simulation_qualified(false,false,2.,current,zero));
+  EXPECT_FALSE(vi::simulation_qualified(false,false,2.,zero,external));
+  EXPECT_FALSE(vi::simulation_qualified(true,false,2.,zero,zero));
+  EXPECT_FALSE(vi::simulation_qualified(false,true,2.,zero,zero));
+  EXPECT_FALSE(vi::simulation_qualified(false,false,-.1,zero,zero));
+  vi::HardwareSample sample;
+  ASSERT_TRUE(sample.advance(.01,zero));
+  ASSERT_TRUE(sample.observe(2.,{},{}));
+  const double generation=sample.generation;
+  EXPECT_FALSE(sample.advance(.01,zero,false));
+  EXPECT_EQ(sample.valid,0.);
+  EXPECT_GT(sample.generation,generation);
+  EXPECT_FALSE(sample.advance(.01,zero,false));
+  ASSERT_TRUE(sample.advance(.01,zero,true));
+  ASSERT_TRUE(sample.observe(2.,{},{}));
+  EXPECT_DOUBLE_EQ(sample.period,1e-6); // New anchor, no contaminated impulse.
+}
+
+TEST(IdentificationRetention, ContinuousRmsExcludesPreAcceptanceSupport) {
+  vi::ModelRetention retention({},false);
+  auto p=vi::Parameters::Ones().eval();
+  auto solve=[&](const auto &,const auto &){return fit(p);};
+  retention.update(window(0,p),solve);
+  ASSERT_TRUE(retention.update(window(11,p),solve).accepted);
+  auto fresh=window(15,p,0);
+  for(auto t:fresh.times) fresh.support_starts.push_back(t-4.);
+  fresh.wrench.setConstant(1000.);
+  EXPECT_FALSE(retention.update(fresh,solve).retained_rms_available);
+  fresh=window(20,p,0);
+  for(size_t i=0;i<fresh.times.size();++i) {
+    fresh.support_starts.push_back(fresh.times[i]-4.);
+    for(int axis=0;axis<6;++axis)
+      fresh.wrench[6*i+axis]=fresh.support_starts[i]<=21.?1000.:2.;
+  }
+  const auto result=retention.update(fresh,solve);
+  ASSERT_TRUE(result.retained_rms_available);
+  EXPECT_GT(result.retained_rms_start-4.,21.);
+  EXPECT_DOUBLE_EQ(result.retained_rms[0],2.);
+}
+
+TEST(IdentificationWindow, TaskHorizonChangeInvalidatesOldSupport) {
+  vi::LiveWindow live(300,.25,4.);
+  const auto epoch=live.epoch();
+  live.set_horizon(500);
+  EXPECT_GT(live.epoch(),epoch);
+  EXPECT_EQ(live.size(),0u);
+  const auto stable=live.epoch();
+  live.set_horizon(500);
+  EXPECT_EQ(live.epoch(),stable);
+  EXPECT_THROW(live.set_horizon(1),std::invalid_argument);
+}
+
+TEST(IdentificationRetention, ReportsLastValidationBetweenIndependentBlocks) {
+  vi::ModelRetention retention({},false);
+  auto p=vi::Parameters::Ones().eval();
+  auto solve=[&](const auto &,const auto &){return fit(p);};
+  retention.update(window(0,p),solve);
+  const auto accepted=retention.update(window(11,p),solve);
+  ASSERT_TRUE(accepted.accepted);
+  EXPECT_GE(accepted.retained_error,0.);
+  const auto waiting=retention.update(window(11.1,p),solve);
+  EXPECT_TRUE(waiting.valid);
+  EXPECT_DOUBLE_EQ(waiting.retained_error,accepted.retained_error);
+  auto changed=window(30,p);changed.epoch=3;
+  EXPECT_EQ(retention.update(changed,solve).retained_error,-1.);
+}

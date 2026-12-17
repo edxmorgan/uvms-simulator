@@ -129,12 +129,12 @@ class HardwareArmObserverWorker {
     std::array<double,4> torque, variance, at_limit, locked, admitted;
     std::array<double,16> covariance;
     double valid, step, sample_step;
-    Clock::time_point oldest;
+    Clock::time_point oldest, posterior_time;
     uint64_t fault_epoch;
     void apply(HardwareArmObserver &out, Clock::time_point now) const {
       out.torque=torque; out.variance=variance; out.at_limit=at_limit;
       out.locked=locked; out.admitted=admitted; out.covariance=covariance;
-      out.step=step; out.sample_step=sample_step;
+      out.step=step; out.sample_step=sample_step; out.last=posterior_time;
       out.valid=(now>=oldest && now-oldest<=std::chrono::milliseconds(150)) ? valid : 0.;
     }
   };
@@ -203,7 +203,7 @@ class HardwareArmObserverWorker {
         oldest=std::min(oldest,stamp);
       Result result{observer_.torque,observer_.variance,observer_.at_limit,observer_.locked,
                     observer_.admitted,observer_.covariance,observer_.valid,observer_.step,
-                    observer_.sample_step,oldest,pending.fault_epoch};
+                    observer_.sample_step,oldest,observer_.last,pending.fault_epoch};
       { std::lock_guard<std::mutex> lock(mutex_); result_=result; }
     }
   }

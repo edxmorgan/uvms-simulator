@@ -96,7 +96,7 @@ RetentionResult ModelRetention::update(const Window & w,const Solver & solve) {
   }
   if(!epoch_ || *epoch_!=w.epoch) {
     epoch_=w.epoch;retained_.reset();pending_.reset();archive_.reset();archive_information_=0.;stale_=false;
-    contradictions_=0;last_validation_end_=w.start;last_rejection_.clear();
+    contradictions_=0;retained_error_=-1.;last_validation_end_=w.start;last_rejection_.clear();
   }
   RetentionResult out;
   out.information=information(w.design);
@@ -115,7 +115,7 @@ RetentionResult ModelRetention::update(const Window & w,const Solver & solve) {
   if(auto block=later(last_validation_end_)) {
     last_validation_end_=w.end;
     if(retained_) {
-      out.retained_error=error(*block,retained_->fit.parameters);
+      out.retained_error=retained_error_=error(*block,retained_->fit.parameters);
       if(out.retained_error>config_.change_error)++contradictions_;
       else contradictions_=0;
       if(contradictions_>=config_.change_blocks) {
@@ -151,6 +151,7 @@ RetentionResult ModelRetention::update(const Window & w,const Solver & solve) {
         if(out.validation_error<=config_.max_validation_error && replace) {
           retained_=std::move(pending_);retained_->accepted_time=w.end;
           stale_=false;contradictions_=0;out.accepted=true;
+          retained_error_=out.validation_error;
           last_rejection_.clear();
           if(!archive_ || retained_->info.minimum>archive_information_) {
             archive_=retained_->training;
@@ -204,6 +205,7 @@ RetentionResult ModelRetention::update(const Window & w,const Solver & solve) {
     if(!out.detail.empty())out.detail += "; ";
     out.detail += last_rejection_;
   }
+  out.retained_error=retained_error_;
   out.available=retained_.has_value();
   const bool outside_regime=retained_ && retained_->info.net_weight_only && !out.information.net_weight_only;
   out.valid=out.available && !stale_ && !outside_regime;
@@ -215,14 +217,15 @@ RetentionResult ModelRetention::update(const Window & w,const Solver & solve) {
     // Continuous monitoring, separate from the disjoint validation votes.
     // Never score training/acceptance data as new measurements for this model.
     const double after=std::max(retained_->accepted_time,w.end-config_.validation_seconds);
-    const auto first=std::upper_bound(w.times.begin(),w.times.end(),after);
-    if(first!=w.times.end()) {
-      const auto index=std::distance(w.times.begin(),first);
+    const auto &support=w.support_starts.empty() ? w.times : w.support_starts;
+    const auto first=std::upper_bound(support.begin(),support.end(),after);
+    if(first!=support.end()) {
+      const auto index=std::distance(support.begin(),first);
       const auto rows=w.design.rows()-6*index;
       out.retained_rms=residual_rms(w.design.bottomRows(rows),w.wrench.tail(rows),out.parameters);
       out.retained_rms_available=true;
-      out.retained_rms_samples=w.times.end()-first;
-      out.retained_rms_start=*first;out.retained_rms_end=w.end;
+      out.retained_rms_samples=support.end()-first;
+      out.retained_rms_start=w.times[index];out.retained_rms_end=w.end;
     }
   }
   out.status=stale_?"retained_stale_validation_failed":outside_regime?"retained_outside_identified_regime":out.accepted?"retained_updated":

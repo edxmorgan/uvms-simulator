@@ -74,15 +74,9 @@ public:
         double gravityT_y = 0;
         double gravityT_z = 0;
         // Constructors
-        State()
-        {
-            std::cout << "Default State constructor called.\n";
-        }
+        State() = default;
 
-        State(double pos) : position(pos), filtered_position(pos)
-        {
-            std::cout << "State constructor with pos called. Position set to " << pos << "\n";
-        }
+        State(double pos) : position(pos), filtered_position(pos) {}
     };
 
     State default_state_{}, command_state_{}, current_state_{}, async_state_{};

@@ -1,0 +1,8 @@
+# prepare validates/stages; commit is acknowledged after a control-cycle boundary.
+# abort drops an uncommitted stage; status reads the committed model.
+string operation
+ActiveModel model
+---
+bool success
+string message
+ActiveModel model

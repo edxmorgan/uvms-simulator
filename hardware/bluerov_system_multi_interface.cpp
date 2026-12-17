@@ -1,3 +1,5 @@
+#include "ros2_control_blue_reach_5/nominal_vehicle_parameters.hpp"
+#include "ros2_control_blue_reach_5/calibration_admission.hpp"
 // Copyright (C) 2024 Edward Morgan
 //
 // This program is free software: you can redistribute it and/or modify
@@ -14,6 +16,7 @@
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 #include "ros2_control_blue_reach_5/bluerov_system_multi_interface.hpp"
+#include "ros2_control_blue_reach_5/kinematic_vehicle_filter.hpp"
 
 #include "ros2_control_blue_reach_5/dvldriver.hpp"
 #include <angles/angles.h>
@@ -124,22 +127,43 @@ namespace ros2_control_blue_reach_5
         // Print the CasADi version
         std::string casadi_version = CasadiMeta::version();
         RCLCPP_INFO(rclcpp::get_logger("BlueRovSystemMultiInterfaceHardware"), "CasADi computer from vehicle system: %s", casadi_version.c_str());
-        RCLCPP_INFO(rclcpp::get_logger("BlueRovSystemMultiInterfaceHardware"), "Testing casadi ready for operations");
 
         // Use CasADi's "external" to load the compiled functions
-        utils_service.usage_cplusplus_checks("test", "libtest.so", "vehicle");
         utils_service.genForces2propThrust = utils_service.load_casadi_fun("F_thrusters", "libF_thrust.so");
         utils_service.from_thrust_to_pwm = utils_service.load_casadi_fun("getNpwm", "libThrust_PWM.so");
-        utils_service.uv_Exkalman_update = utils_service.load_casadi_fun("disturbance_ekf_update", "libdisturbanceEKF_next.so");
-        estimator_predict_ = utils_service.load_casadi_fun("disturbance_ekf_predict", "libdisturbanceEKF_next.so");
-        estimator_covariance_predict_ = utils_service.load_casadi_fun("disturbance_ekf_predict_covariance", "libdisturbanceEKF_next.so");
-        estimator_correct_ = utils_service.load_casadi_fun("disturbance_ekf_correct", "libdisturbanceEKF_next.so");
-        sensor_correct_ = utils_service.load_casadi_fun("disturbance_ekf_sensor_correct", "libdisturbanceEKF_next.so");
-        sensor_model_ = utils_service.load_casadi_fun("vehicle_sensor_model", "libdisturbanceEKF_next.so");
+        const auto selection = get_hardware_info().hardware_parameters.find("state_estimator");
+        const std::string estimator = selection == get_hardware_info().hardware_parameters.end()
+            ? "kinematic_kalman" : selection->second;
+        if (estimator != "kinematic_kalman" && estimator != "disturbance_ekf") {
+            RCLCPP_ERROR(rclcpp::get_logger("BlueRovSystemMultiInterfaceHardware"),
+                "Unknown state_estimator: %s", estimator.c_str());
+            return hardware_interface::CallbackReturn::ERROR;
+        }
+        calibrated_estimator_parameters_.clear();
+        use_disturbance_ekf_ = estimator == "disturbance_ekf";
+        if(use_disturbance_ekf_) {
+            try { calibrated_estimator_parameters_=uvms::calibration::vehicle(get_hardware_info().hardware_parameters); }
+            catch(const std::exception &error) {
+                RCLCPP_ERROR(rclcpp::get_logger("VehicleCalibration"),"%s",error.what());
+                return hardware_interface::CallbackReturn::ERROR;
+            }
+        }
+
+            utils_service.uv_Exkalman_update = utils_service.load_casadi_fun("disturbance_ekf_update", "libdisturbanceEKF_next.so");
+            estimator_predict_ = utils_service.load_casadi_fun("disturbance_ekf_predict", "libdisturbanceEKF_next.so");
+            estimator_covariance_predict_ = utils_service.load_casadi_fun("disturbance_ekf_predict_covariance", "libdisturbanceEKF_next.so");
+            estimator_correct_ = utils_service.load_casadi_fun("disturbance_ekf_correct", "libdisturbanceEKF_next.so");
+            sensor_correct_ = utils_service.load_casadi_fun("disturbance_ekf_sensor_correct", "libdisturbanceEKF_next.so");
+            sensor_model_ = utils_service.load_casadi_fun("vehicle_sensor_model", "libdisturbanceEKF_next.so");
+            estimator_nominal_parameters_ = casadi::DM(calibrated_estimator_parameters_.empty() ? default_nominal_vehicle_parameters() : calibrated_estimator_parameters_);
+            const auto estimator_model = calibrated_estimator_parameters_.empty() ? default_nominal_vehicle_parameters() : calibrated_estimator_parameters_;
+            std::copy(estimator_model.begin(), estimator_model.end(), estimator_model_readback_.begin());
+            kinematic_update_ = make_kinematic_vehicle_filter();
+            kinematic_gyro_correct_ = make_kinematic_gyro_correction();
         utils_service.pwm_to_thrusts = utils_service.load_casadi_fun("pwm_to_thrusts", "libPWM_THRUST.so");
-        estimator_nominal_parameters_ = casadi::DM(default_nominal_vehicle_parameters());
-        const auto estimator_model = default_nominal_vehicle_parameters();
-        std::copy(estimator_model.begin(), estimator_model.end(), estimator_model_readback_.begin());
+        RCLCPP_INFO(rclcpp::get_logger("BlueRovSystemMultiInterfaceHardware"),
+            "Vehicle state estimator: %s%s", estimator.c_str(),
+            use_disturbance_ekf_ ? " (experimental, explicitly enabled)" : " (previous kinematic filter)");
         utils_service.pwm2rads = utils_service.load_casadi_fun("pwm_to_rads", "libPWM_RAD.so");
         utils_service.unwrap = utils_service.load_casadi_fun("unwrap", "libAngWrap.so");
 
@@ -334,7 +358,7 @@ namespace ros2_control_blue_reach_5
             RCLCPP_INFO(rclcpp::get_logger("BlueRovSystemMultiInterfaceHardware"), "CameraMountPitch_channel: %d", hw_vehicle_struct.cameraMountPitch_channel);
 
             // Navigation/diagnostics, disturbance observer and 21 identification fields.
-            constexpr std::size_t expected_gpio_state_interfaces = 205;
+            constexpr std::size_t expected_gpio_state_interfaces = 249;
             if (gpio.state_interfaces.size() != expected_gpio_state_interfaces)
             {
                 RCLCPP_FATAL(
@@ -357,6 +381,35 @@ namespace ros2_control_blue_reach_5
         return hardware_interface::CallbackReturn::SUCCESS;
     }
 
+    void BlueRovSystemMultiInterfaceHardware::reset_navigation_prior()
+    {
+        // Initialize state estimate vector (18x1)
+        x_est_ = casadi::DM::zeros(18, 1);
+        // Initialize state covariance as a 18x18 identity scaled by a small value.
+        P_est_ = casadi::DM::eye(18) * 0.001;
+        disturbance_covariance_.fill(0.0);
+        if (use_disturbance_ekf_)
+            for (int i = 12; i < 18; ++i) P_est_(i, i) = 1.0;
+        estimator_initialized_ = false;
+        estimator_valid_ = 0.0;
+        estimator_step_ = 0.0;
+        disturbance_metadata_.reset();
+        estimator_applied_input_ = casadi::DM::zeros(6, 1);
+        estimated_disturbance_.fill(0.0);
+        // right after P_ = diag(Q_vector) and R_ = diag(R_vector);
+        for (std::size_t i = 0; i < 18; ++i)
+        {
+            P_diag_[i] = double(P_est_(i, i));
+            if (use_disturbance_ekf_ && i >= 12) for (int j=0;j<6;++j)
+                disturbance_covariance_[6*(i-12)+j]=double(P_est_(i,12+j));
+        }
+
+        first_imu_read = true;
+        navigation_sensors_valid_ = false;
+        navigation_validity_.fill(0.0);
+        navigation_reinitialization_required_ = false;
+    }
+
     hardware_interface::CallbackReturn BlueRovSystemMultiInterfaceHardware::on_configure(
         const rclcpp_lifecycle::State & /*previous_state*/)
     {
@@ -371,13 +424,17 @@ namespace ros2_control_blue_reach_5
             raw_imu_received_={};raw_imu_new_.fill(0.);raw_imu_measurement_.fill(0.);
             last_pressure_stamp_ = 0;
             last_dvl_stamp_ = -1.0;
+            dvl_valid_velocity_.fill(0.);
+            dvl_valid_covariance_ = {};
             first_imu_read = true;
+            navigation_validity_.fill(0.0);
         }
         // setup realtime buffers, ROS publishers ...
         try
         {
             // Initialize node
             node_topics_interface_ = std::make_shared<rclcpp::Node>(system_name + "_topics_interface");
+        active_model_endpoint_.start(node_topics_interface_,hw_vehicle_struct.robot_prefix,false,true);
             configure_sensor_measurements();
             // Initialize executor and add node
             executor_ = std::make_shared<rclcpp::executors::SingleThreadedExecutor>();
@@ -414,17 +471,21 @@ namespace ros2_control_blue_reach_5
             auto &transform_message = realtime_transform_publisher_->msg_;
             transform_message.transforms.resize(1);
 
-            // Setup IMU subscription with Reliable QoS for testing
+            // Match the MAVROS sensor publishers with bounded best-effort queues.
             auto imu_callback =
                 [this](const std::shared_ptr<sensor_msgs::msg::Imu> imu_msg) -> void
             {
-                // RCLCPP_INFO(rclcpp::get_logger("BlueRovSystemMultiInterfaceHardware"), "Received IMU message");
+                imu_callback_count_.fetch_add(1, std::memory_order_relaxed);
                 {
                     std::lock_guard<std::mutex> lock(imu_mutex_);
                     if (imu_msg->header.frame_id != "base_link" &&
-                        imu_msg->header.frame_id != hw_vehicle_struct.body_frame_id) return;
+                        imu_msg->header.frame_id != hw_vehicle_struct.body_frame_id) {
+                        ++imu_frame_rejections_;
+                        return;
+                    }
                     const int64_t stamp = rclcpp::Time(imu_msg->header.stamp).nanoseconds();
-                    if (stamp <= last_imu_stamp_ || imu_msg->orientation_covariance[0] < 0) return;
+                    if (stamp <= last_imu_stamp_) { ++imu_stamp_rejections_; return; }
+                    if (imu_msg->orientation_covariance[0] < 0) { ++imu_orientation_rejections_; return; }
 
                     hw_vehicle_struct.imu_state.orientation_w = imu_msg->orientation.w;
                     hw_vehicle_struct.imu_state.orientation_x = imu_msg->orientation.x;
@@ -438,6 +499,7 @@ namespace ros2_control_blue_reach_5
                     imu_q.normalize();
                     last_imu_stamp_ = stamp;
                     imu_received_ = std::chrono::steady_clock::now();
+                    ++imu_accepted_count_;
 
                     // Convert quaternion to roll, pitch, yaw
                     tf2::Matrix3x3(imu_q).getRPY(hw_vehicle_struct.imu_state.roll,
@@ -469,7 +531,7 @@ namespace ros2_control_blue_reach_5
                 [this](sensor_msgs::msg::Imu::ConstSharedPtr m){receive_raw_imu(*m);});
 
             RCLCPP_INFO(rclcpp::get_logger("BlueRovSystemMultiInterfaceHardware"),
-                        "Subscribed to /mavros/imu/data with Reliable QoS");
+                        "Subscribed to /mavros/imu/data with Best Effort QoS");
 
             mavlink_sub_ = node_topics_interface_->create_subscription<mavros_msgs::msg::Mavlink>(
                 "/uas1/mavlink_source",
@@ -518,32 +580,7 @@ namespace ros2_control_blue_reach_5
                         switch (dvl_msg.message_type) {
                             case blue::dynamics::DVLMessageType::VELOCITY: {
                                 dv_vel = std::get<blue::dynamics::DVLVelocityMessage>(dvl_msg.data);
-                                // Parsing validates sample values/covariance before the timestamp watermark.
-                                // Reject replayed/out-of-order samples before modifying any
-                                // measurement used by the estimator or its validity gate.
-                                if (dv_vel.time_of_validity <= last_dvl_stamp_) break;
-                                last_dvl_stamp_ = dv_vel.time_of_validity;
-                                hw_vehicle_struct.dvl_state.altitude = dv_vel.altitude;
-                                hw_vehicle_struct.dvl_state.fom = dv_vel.fom;
-                                hw_vehicle_struct.dvl_state.format = dv_vel.format;
-                                hw_vehicle_struct.dvl_state.status = dv_vel.status;
-                                hw_vehicle_struct.dvl_state.time = dv_vel.time;
-                                hw_vehicle_struct.dvl_state.covariance = dv_vel.covariance;
-                                hw_vehicle_struct.dvl_state.time_of_transmission = dv_vel.time_of_transmission;
-                                hw_vehicle_struct.dvl_state.time_of_validity = dv_vel.time_of_validity;
-                                hw_vehicle_struct.dvl_state.transducers = dv_vel.transducers;
-                                hw_vehicle_struct.dvl_state.type = dv_vel.type;
-                                hw_vehicle_struct.dvl_state.velocity_valid = dv_vel.velocity_valid &&
-                                    std::isfinite(dv_vel.vx) && std::isfinite(dv_vel.vy) && std::isfinite(dv_vel.vz);
-                                if (hw_vehicle_struct.dvl_state.velocity_valid) {
-                                    dvl_received_ = std::chrono::steady_clock::now();
-                                    estimator_dvl_new_ = true;
-                                }
-                                hw_vehicle_struct.dvl_state.vx = dv_vel.vx;
-                                hw_vehicle_struct.dvl_state.vy = dv_vel.vy;
-                                hw_vehicle_struct.dvl_state.vz = dv_vel.vz;
-
-                                new_dvl_data_available_ = true;
+                                receive_dvl_velocity(dv_vel);
                                 break;
                             }
                             case blue::dynamics::DVLMessageType::POSITION_LOCAL: {
@@ -593,24 +630,6 @@ namespace ros2_control_blue_reach_5
             return CallbackReturn::ERROR;
         }
 
-        // Initialize state estimate vector (18x1)
-        x_est_ = casadi::DM::zeros(18, 1);
-        // Initialize state covariance as a 18x18 identity scaled by a small value.
-        P_est_ = casadi::DM::eye(18) * 0.001;
-        for (int i = 12; i < 18; ++i) P_est_(i, i) = 1.0;
-        estimator_initialized_ = false;
-        estimator_valid_ = 0.0;
-        estimator_step_ = 0.0;
-        estimator_applied_input_ = casadi::DM::zeros(6, 1);
-        estimated_disturbance_.fill(0.0);
-        // right after P_ = diag(Q_vector) and R_ = diag(R_vector);
-        for (std::size_t i = 0; i < 18; ++i)
-        {
-            P_diag_[i] = double(P_est_(i, i));
-            if (i >= 12) for (int j=0;j<6;++j)
-                disturbance_covariance_[6*(i-12)+j]=double(P_est_(i,12+j));
-        }
-
         // Process noise covariance: 18x18, scaled by 0.01
         casadi::DM Q_vector = casadi::DM::zeros(18, 1);
         Q_vector(0) = 0.001;
@@ -635,7 +654,13 @@ namespace ros2_control_blue_reach_5
         // DVL covariance is populated from each accepted A50 packet in read().
         R_ = casadi::DM::eye(7);
         for (int i=0; i<4; ++i) R_(i,i) = depth_attitude_variances_[i];
+        ekf_process_covariance_=Q_;ekf_measurement_covariance_=R_;
+        if (!use_disturbance_ekf_) {
+            Q_ = kinematic_vehicle_process_covariance();
+            R_ = kinematic_vehicle_measurement_covariance();
+        }
 
+        reset_navigation_prior();
         RCLCPP_INFO(rclcpp::get_logger("BlueRovSystemMultiInterfaceHardware"),
                     "Initialized P_est_, Q_, and R_ for Kalman filter.");
 
@@ -894,9 +919,15 @@ namespace ros2_control_blue_reach_5
             state_interfaces.emplace_back(get_hardware_info().gpios[0].name,
                 "estimated_disturbance." + axes[i], &estimated_disturbance_[i]);
             state_interfaces.emplace_back(get_hardware_info().gpios[0].name,
-                "estimated_disturbance.variance." + axes[i], &P_diag_[12+i]);
+                "estimated_disturbance.variance." + axes[i], &disturbance_covariance_[7*i]);
         }
+        disturbance_metadata_.export_interfaces(get_hardware_info().gpios[0].name, state_interfaces);
         state_interfaces.emplace_back(get_hardware_info().gpios[0].name, "estimator_valid", &estimator_valid_);
+        const std::array<std::string, 4> navigation_names{
+            "imu_valid", "pressure_valid", "dvl_valid", "estimator_valid"};
+        for (std::size_t i = 0; i < navigation_names.size(); ++i)
+            state_interfaces.emplace_back(get_hardware_info().gpios[0].name,
+                "navigation." + navigation_names[i], &navigation_validity_[i]);
         state_interfaces.emplace_back(get_hardware_info().gpios[0].name, "estimator_step", &estimator_step_);
         for (std::size_t i=0;i<6;++i)
             state_interfaces.emplace_back(get_hardware_info().gpios[0].name,
@@ -1088,8 +1119,10 @@ namespace ros2_control_blue_reach_5
     hardware_interface::return_type BlueRovSystemMultiInterfaceHardware::read(
         const rclcpp::Time &time, const rclcpp::Duration &period)
     {
+        active_model_endpoint_.apply_pending([this](const msg::ActiveModel &m){apply_active_model(m);});
         delta_seconds = period.seconds();
         time_seconds = time.seconds();
+        navigation_validity_.fill(0.0);
 
         // A coherent snapshot and single-consumption flags are protected together.
         std::unique_lock<std::mutex> imu_lock(imu_mutex_, std::defer_lock);
@@ -1103,21 +1136,38 @@ namespace ros2_control_blue_reach_5
             return stamp != std::chrono::steady_clock::time_point{} &&
                 std::chrono::duration<double>(now - stamp).count() <= timeout;
         };
-        const bool imu_fresh = fresh(imu_received_, imu_timeout_s_);
-        const bool pressure_fresh = fresh(pressure_received_, pressure_timeout_s_);
-        if (estimator_dvl_new_ && !update_dvl_measurement_covariance()) {
+        const auto &imu = hw_vehicle_struct.imu_state;
+        const bool imu_fresh = fresh(imu_received_, imu_timeout_s_) &&
+            std::isfinite(imu.roll) && std::isfinite(imu.pitch) && std::isfinite(imu.yaw);
+        const bool pressure_fresh = fresh(pressure_received_, pressure_timeout_s_) &&
+            std::isfinite(hw_vehicle_struct.depth_from_pressure2);
+        if (use_disturbance_ekf_ && estimator_dvl_new_ && !update_dvl_measurement_covariance()) {
             hw_vehicle_struct.dvl_state.velocity_valid = false;
             estimator_dvl_new_ = false;
             RCLCPP_WARN_THROTTLE(rclcpp::get_logger("BlueRovSystemMultiInterfaceHardware"),
                 *node_topics_interface_->get_clock(), 5000,
                 "A50 covariance is invalid; skipping velocity observation, disturbance estimate invalid");
         }
-        const bool dvl_fresh = use_dvl_ && hw_vehicle_struct.dvl_state.velocity_valid &&
-            fresh(dvl_received_, dvl_timeout_s_);
+        // Receipt age and the device validity flag remain telemetry. The
+        // April 2025 kinematic path uses the latest stored DVL packet each
+        // read, without an age/validity veto or command cancellation.
+        const bool dvl_observation_recent = use_dvl_ && fresh(dvl_received_, dvl_timeout_s_);
+        const bool dvl_fresh = use_disturbance_ekf_
+            ? dvl_observation_recent && hw_vehicle_struct.dvl_state.velocity_valid &&
+                std::all_of(dvl_valid_velocity_.begin(), dvl_valid_velocity_.end(),
+                            [](double v){return std::isfinite(v);})
+            : use_dvl_;
+        navigation_validity_[1] = pressure_fresh ? 1.0 : 0.0;
+        navigation_validity_[2] = dvl_observation_recent && hw_vehicle_struct.dvl_state.velocity_valid ? 1.0 : 0.0;
         navigation_sensors_valid_ = imu_fresh && pressure_fresh;
-        const bool full_observation = navigation_sensors_valid_ && dvl_fresh;
+        const bool full_observation = navigation_sensors_valid_ && dvl_fresh && hw_vehicle_struct.dvl_state.velocity_valid;
         const bool raw_fresh=fresh(raw_imu_received_,imu_timeout_s_);
-        noise_adaptation_.before_prediction(Q_, full_observation && raw_fresh &&
+        // Tracking needs observed angular velocity as well as AHRS attitude;
+        // a finite prediction alone does not make IMU feedback available.
+        navigation_validity_[0] = imu_fresh && (!use_disturbance_ekf_ || (raw_fresh && raw_imu_available_[0] &&
+            std::all_of(raw_imu_measurement_.begin(), raw_imu_measurement_.begin()+3,
+                [](double value) { return std::isfinite(value); }))) ? 1.0 : 0.0;
+        if (use_disturbance_ekf_) noise_adaptation_.before_prediction(Q_, full_observation && raw_fresh &&
             raw_imu_available_[0] && raw_imu_available_[1]);
         // Identification keeps its coherent raw-sensor endpoint contract. EKF
         // measurement consumption must not determine this independent cadence.
@@ -1131,194 +1181,258 @@ namespace ros2_control_blue_reach_5
             estimator_valid_ = 0.0;
             RCLCPP_WARN_THROTTLE(rclcpp::get_logger("BlueRovSystemMultiInterfaceHardware"),
                 *node_topics_interface_->get_clock(), 5000,
-                "Sensor dropout: IMU fresh=%d pressure fresh=%d; thrusters held neutral",
-                imu_fresh, pressure_fresh);
+                "Sensor dropout: IMU fresh=%d pressure fresh=%d; observation updates unavailable; "
+                "imu_callbacks=%lu accepted=%lu frame_rejections=%lu stamp_rejections=%lu orientation_rejections=%lu",
+                imu_fresh, pressure_fresh,
+                static_cast<unsigned long>(imu_callback_count_.load()),
+                static_cast<unsigned long>(imu_accepted_count_.load()),
+                static_cast<unsigned long>(imu_frame_rejections_.load()),
+                static_cast<unsigned long>(imu_stamp_rejections_.load()),
+                static_cast<unsigned long>(imu_orientation_rejections_.load()));
             // Initialize only from actual observations. After initialization,
             // continue prediction/TF and available corrections, with validity
-            // false and commands neutral, rather than repeatedly resetting P.
+            // false, rather than repeatedly resetting P. Command transport is
+            // independent; tracking consumers must check navigation validity.
             if (!estimator_initialized_) return hardware_interface::return_type::OK;
         }
-        if (!full_observation) {
+        if (use_disturbance_ekf_ && !full_observation) {
             identification_sample_.reset();
             estimator_valid_ = 0.0;
             RCLCPP_WARN_THROTTLE(rclcpp::get_logger("BlueRovSystemMultiInterfaceHardware"),
                 *node_topics_interface_->get_clock(), 5000,
-                "Full sensor set unavailable (IMU=%d pressure=%d DVL=%d): predicting with available updates; disturbance and identification invalid",
-                imu_fresh, pressure_fresh, dvl_fresh);
+                "Full sensor set unavailable (IMU=%d pressure=%d DVL latest=%d recent=%d): predicting with available updates; disturbance and identification invalid",
+                imu_fresh, pressure_fresh, int(hw_vehicle_struct.dvl_state.velocity_valid), dvl_fresh);
         }
-        if (!std::isfinite(delta_seconds) || delta_seconds <= 0.0 || delta_seconds > 0.5) {
-            noise_adaptation_.before_prediction(Q_, false);
+        if (use_disturbance_ekf_ && navigation_reinitialization_required_)
+            return hardware_interface::return_type::OK;
+        if (!std::isfinite(delta_seconds) || delta_seconds <= 0.0 ||
+            (use_disturbance_ekf_ && delta_seconds > 0.5)) {
+            if (use_disturbance_ekf_) noise_adaptation_.before_prediction(Q_, false);
             navigation_sensors_valid_ = false;
             identification_sample_.reset();
             estimator_valid_ = 0.0;
-            return hardware_interface::return_type::ERROR;
+            estimator_initialized_ = false;
+            navigation_reinitialization_required_ = use_disturbance_ekf_;
+            RCLCPP_WARN_THROTTLE(rclcpp::get_logger("BlueRovSystemMultiInterfaceHardware"),
+                *node_topics_interface_->get_clock(), 5000,
+                "Navigation prediction period invalid; retaining last finite state");
+            return hardware_interface::return_type::OK;
         }
+
+        // Copy and consume sensor inputs together. Estimation never holds the
+        // callback mutexes or clears flags belonging to a later observation.
+        auto imu_snapshot = hw_vehicle_struct.imu_state;
+        const double pressure_depth = hw_vehicle_struct.depth_from_pressure2;
+        const auto dvl_velocity = dvl_valid_velocity_;
+        const auto raw_measurement = raw_imu_measurement_;
+        auto raw_mask = raw_imu_new_;
+        const auto raw_available = raw_imu_available_;
+        const bool imu_new = imu_new_msg_;
+        const bool pressure_new = pressure_new_;
+        const bool dvl_new = estimator_dvl_new_;
+        const std::array<std::chrono::steady_clock::time_point, 3> sensor_received{
+            imu_received_, pressure_received_, dvl_received_};
+        imu_new_msg_ = pressure_new_ = estimator_dvl_new_ = false;
+        raw_imu_new_.fill(0.);
+        // This raw DVL publication uses the same protected sensor snapshot.
+        if (new_dvl_data_available_) publishDVLVelocity(time);
+        new_dvl_data_available_ = false;
+        imu_lock.unlock();
+        pressure_lock.unlock();
+        dvl_lock.unlock();
 
         if (first_imu_read)
         {
-            last_wrapped_roll = hw_vehicle_struct.imu_state.roll;
-            unwrap_roll_rt = hw_vehicle_struct.imu_state.roll;
+            last_wrapped_roll = imu_snapshot.roll;
+            unwrap_roll_rt = imu_snapshot.roll;
 
-            last_wrapped_pitch = hw_vehicle_struct.imu_state.pitch;
-            unwrap_pitch_rt = hw_vehicle_struct.imu_state.pitch;
+            last_wrapped_pitch = imu_snapshot.pitch;
+            unwrap_pitch_rt = imu_snapshot.pitch;
 
-            last_wrapped_yaw = hw_vehicle_struct.imu_state.yaw;
-            unwrap_yaw_rt = hw_vehicle_struct.imu_state.yaw;
+            last_wrapped_yaw = imu_snapshot.yaw;
+            unwrap_yaw_rt = imu_snapshot.yaw;
 
             first_imu_read = false;
         };
-        std::vector<casadi::DM> roll_wrapping_inputs = {hw_vehicle_struct.imu_state.roll, last_wrapped_roll, unwrap_roll_rt};
+        std::vector<casadi::DM> roll_wrapping_inputs = {imu_snapshot.roll, last_wrapped_roll, unwrap_roll_rt};
         std::vector<casadi::DM> roll_wrap_res = utils_service.unwrap(roll_wrapping_inputs);
 
         // Extract result
         unwrap_roll_rt = roll_wrap_res[0];
         last_wrapped_roll = roll_wrap_res[1];
 
-        std::vector<casadi::DM> pitch_wrapping_inputs = {hw_vehicle_struct.imu_state.pitch, last_wrapped_pitch, unwrap_pitch_rt};
+        std::vector<casadi::DM> pitch_wrapping_inputs = {imu_snapshot.pitch, last_wrapped_pitch, unwrap_pitch_rt};
         std::vector<casadi::DM> pitch_wrap_res = utils_service.unwrap(pitch_wrapping_inputs);
 
         // Extract result
         unwrap_pitch_rt = pitch_wrap_res[0];
         last_wrapped_pitch = pitch_wrap_res[1];
 
-        std::vector<casadi::DM> yaw_wrapping_inputs = {hw_vehicle_struct.imu_state.yaw, last_wrapped_yaw, unwrap_yaw_rt};
+        std::vector<casadi::DM> yaw_wrapping_inputs = {imu_snapshot.yaw, last_wrapped_yaw, unwrap_yaw_rt};
         std::vector<casadi::DM> yaw_wrap_res = utils_service.unwrap(yaw_wrapping_inputs);
 
         // Extract result
         unwrap_yaw_rt = yaw_wrap_res[0];
         last_wrapped_yaw = yaw_wrap_res[1];
 
-        hw_vehicle_struct.imu_state.roll_unwrap = unwrap_roll_rt.scalar();
-        hw_vehicle_struct.imu_state.pitch_unwrap = unwrap_pitch_rt.scalar();
-        hw_vehicle_struct.imu_state.yaw_unwrap = unwrap_yaw_rt.scalar();
+        imu_snapshot.roll_unwrap = unwrap_roll_rt.scalar();
+        imu_snapshot.pitch_unwrap = unwrap_pitch_rt.scalar();
+        imu_snapshot.yaw_unwrap = unwrap_yaw_rt.scalar();
+        hw_vehicle_struct.imu_state.roll_unwrap = imu_snapshot.roll_unwrap;
+        hw_vehicle_struct.imu_state.pitch_unwrap = imu_snapshot.pitch_unwrap;
+        hw_vehicle_struct.imu_state.yaw_unwrap = imu_snapshot.yaw_unwrap;
 
         // measurements
         casadi::DM y_k = casadi::DM::zeros(7, 1);
         {
-            y_k(0) = hw_vehicle_struct.depth_from_pressure2;
-            y_k(1) = hw_vehicle_struct.imu_state.roll_unwrap;
-            y_k(2) = -hw_vehicle_struct.imu_state.pitch_unwrap;
-            y_k(3) = -hw_vehicle_struct.imu_state.yaw_unwrap;
+            y_k(0) = pressure_depth;
+            y_k(1) = imu_snapshot.roll_unwrap;
+            y_k(2) = -imu_snapshot.pitch_unwrap;
+            y_k(3) = -imu_snapshot.yaw_unwrap;
             // Absent velocity entries are placeholders excluded by the mask,
             // never observations of zero velocity.
             if (dvl_fresh) {
                 const Eigen::Vector3d velocity = sensor_mounts_.dvl_to_body * Eigen::Vector3d(
-                    hw_vehicle_struct.dvl_state.vx, hw_vehicle_struct.dvl_state.vy, hw_vehicle_struct.dvl_state.vz);
+                    dvl_velocity[0], dvl_velocity[1], dvl_velocity[2]);
                 for (int i=0; i<3; ++i) y_k(4+i) = velocity[i];
             }
         };
 
         std::vector<casadi::DM> state_est;
         std::vector<casadi::DM> adaptation_prediction;
+        std::vector<casadi::DM> corrected;
+        const auto previous_state = x_est_;
+        const auto previous_covariance = P_est_;
         try {
             for (double value : y_k.nonzeros())
                 if (!std::isfinite(value)) throw std::runtime_error("nonfinite measurement");
-            if (!estimator_initialized_) {
-                noise_adaptation_.reset(Q_);
-                P_est_ = casadi::DM::eye(18) * 0.001;
-                for (int i = 12; i < 18; ++i) P_est_(i,i) = 1.0;
-                x_est_(casadi::Slice(9,18)) = casadi::DM::zeros(9,1);
-                x_est_(casadi::Slice(2, 6)) = y_k(casadi::Slice(0,4));
-                x_est_(2) = double(y_k(0)) - sensor_mounts_.pressure_depth_offset(
-                    Eigen::Vector3d(double(y_k(1)),double(y_k(2)),double(y_k(3))));
-                if (dvl_fresh) x_est_(casadi::Slice(6,9)) = y_k(casadi::Slice(4,7));
-                else for (int i=6;i<9;++i) P_est_(i,i)=1.0;
-                if (raw_fresh && raw_imu_available_[0]) {
-                    const Eigen::Vector3d omega(raw_imu_measurement_[0],raw_imu_measurement_[1],raw_imu_measurement_[2]);
-                    const Eigen::Vector3d lever_velocity = sensor_mounts_.dvl_lever_velocity(omega);
-                    for (int i=0; i<3; ++i) {
-                        x_est_(9+i) = omega[i];
-                        if (dvl_fresh) x_est_(6+i) = double(y_k(4+i)) - lever_velocity[i];
-                    }
-                }
-                // No truth initialization and no acceleration-as-disturbance states.
+            if (!use_disturbance_ekf_) {
+                auto observation = y_k;
+                const Eigen::Vector3d attitude{double(y_k(1)), double(y_k(2)), double(y_k(3))};
+                observation(0) = pressure_depth - sensor_mounts_.pressure_depth_offset(attitude);
+                const Eigen::Vector3d omega = raw_fresh && raw_available[0]
+                    ? Eigen::Vector3d(raw_measurement[0], raw_measurement[1], raw_measurement[2])
+                    : Eigen::Vector3d(double(x_est_(9)), double(x_est_(10)), double(x_est_(11)));
+                const auto lever_velocity = sensor_mounts_.dvl_lever_velocity(omega);
+                if (dvl_fresh) for (int i=0;i<3;++i)
+                    observation(4+i) = double(observation(4+i)) - lever_velocity[i];
+                casadi::DM mask = casadi::DM::zeros(7,1);
+                // Match the original sample-and-hold read contract. New-packet
+                // and DVL status flags must not suppress the stored observation.
+                for (int i=0;i<4;++i) mask(i) = 1.;
+                for (int i=4;i<7;++i) mask(i) = use_dvl_ ? 1. : 0.;
+                const auto next = kinematic_update_(std::vector<casadi::DM>{
+                    x_est_, P_est_, delta_seconds, observation, Q_, R_, mask});
+                state_est = {next[0], next[1], casadi::DM(), casadi::DM(),
+                    next[0](casadi::Slice(12,18))};
                 estimator_initialized_ = true;
             } else {
-                const auto prediction = casadi_reach_alpha_5::predict_disturbance_covariance(
-                    estimator_covariance_predict_, x_est_, P_est_, estimator_applied_input_,
-                    estimator_nominal_parameters_, delta_seconds, Q_);
-                x_est_ = prediction[0]; P_est_ = prediction[1];
-                adaptation_prediction = prediction;
-            }
-            casadi::DM mask = casadi::DM::zeros(7,1);
-            mask(0) = pressure_new_ && pressure_fresh ? 1.0 : 0.0;
-            for (int i=1;i<4;++i) mask(i) = imu_new_msg_ && imu_fresh ? 1.0 : 0.0;
-            for (int i=4;i<7;++i) mask(i) = estimator_dvl_new_ && dvl_fresh ? 1.0 : 0.0;
+                if (!estimator_initialized_) {
+                    if (use_disturbance_ekf_) noise_adaptation_.reset(use_disturbance_ekf_ ? Q_ : ekf_process_covariance_);
+                    P_est_ = casadi::DM::eye(18) * 0.001;
+                    for (int i = 12; i < 18; ++i) P_est_(i,i) = 1.0;
+                    x_est_(casadi::Slice(9,18)) = casadi::DM::zeros(9,1);
+                    x_est_(casadi::Slice(2, 6)) = y_k(casadi::Slice(0,4));
+                    x_est_(2) = double(y_k(0)) - sensor_mounts_.pressure_depth_offset(
+                        Eigen::Vector3d(double(y_k(1)),double(y_k(2)),double(y_k(3))));
+                    if (dvl_fresh) x_est_(casadi::Slice(6,9)) = y_k(casadi::Slice(4,7));
+                    else for (int i=6;i<9;++i) P_est_(i,i)=1.0;
+                    if (raw_fresh && raw_available[0]) {
+                        const Eigen::Vector3d omega(raw_measurement[0],raw_measurement[1],raw_measurement[2]);
+                        const Eigen::Vector3d lever_velocity = sensor_mounts_.dvl_lever_velocity(omega);
+                        for (int i=0; i<3; ++i) {
+                            x_est_(9+i) = omega[i];
+                            if (dvl_fresh) x_est_(6+i) = double(y_k(4+i)) - lever_velocity[i];
+                        }
+                    }
+                    // No truth initialization and no acceleration-as-disturbance states.
+                    estimator_initialized_ = true;
+                } else {
+                    const auto prediction = casadi_reach_alpha_5::predict_disturbance_covariance(
+                        estimator_covariance_predict_, x_est_, P_est_, estimator_applied_input_,
+                        estimator_nominal_parameters_, delta_seconds, Q_);
+                    x_est_ = prediction[0]; P_est_ = prediction[1];
+                    adaptation_prediction = prediction;
+                }
+                casadi::DM mask = casadi::DM::zeros(7,1);
+                mask(0) = pressure_new && pressure_fresh ? 1.0 : 0.0;
+                for (int i=1;i<4;++i) mask(i) = imu_new && imu_fresh ? 1.0 : 0.0;
+                for (int i=4;i<7;++i) mask(i) = dvl_new && dvl_fresh ? 1.0 : 0.0;
 
-            if(!raw_fresh) raw_imu_new_.fill(0.);
-            const auto raw=casadi::DM(std::vector<double>(raw_imu_measurement_.begin(),raw_imu_measurement_.end()));
-            const auto full_mask=casadi::DM::vertcat({mask,
-                casadi::DM(std::vector<double>(raw_imu_new_.begin(),raw_imu_new_.end()))});
-            sensor_R_(casadi::Slice(0,7),casadi::Slice(0,7))=R_;
-            for(int i=0;i<6;++i) sensor_R_(7+i,7+i)=raw_imu_variance_[i];
-            const auto corrected = sensor_correct_(std::vector<casadi::DM>{
-                x_est_, P_est_, estimator_applied_input_,estimator_nominal_parameters_,
-                casadi::DM::vertcat({y_k,raw}),sensor_R_,full_mask,
-                full_observation ? 1.0 : 0.0,sensor_offsets_,sensor_gravity_});
-            raw_imu_new_.fill(0.);
-            x_est_ = corrected[0]; P_est_ = corrected[1];
-            imu_new_msg_ = pressure_new_ = estimator_dvl_new_ = false;
-            {
-                const auto model = sensor_model_(std::vector<casadi::DM>{
-                    x_est_, estimator_applied_input_, estimator_nominal_parameters_,
-                    sensor_offsets_, sensor_gravity_});
-                state_est = {x_est_,P_est_,corrected[2],corrected[3],model[2]};
-                state_est[1] = P_est_;
+                if(!raw_fresh) raw_mask.fill(0.);
+                const auto raw=casadi::DM(std::vector<double>(raw_measurement.begin(),raw_measurement.end()));
+                const auto full_mask=casadi::DM::vertcat({mask,
+                    casadi::DM(std::vector<double>(raw_mask.begin(),raw_mask.end()))});
+                sensor_R_(casadi::Slice(0,7),casadi::Slice(0,7))=R_;
+                for(int i=0;i<6;++i) sensor_R_(7+i,7+i)=raw_imu_variance_[i];
+                corrected = sensor_correct_(std::vector<casadi::DM>{
+                    x_est_, P_est_, estimator_applied_input_,estimator_nominal_parameters_,
+                    casadi::DM::vertcat({y_k,raw}),sensor_R_,full_mask,
+                    full_observation ? 1.0 : 0.0,sensor_offsets_,sensor_gravity_});
+                x_est_ = corrected[0]; P_est_ = corrected[1];
+                {
+                    const auto model = sensor_model_(std::vector<casadi::DM>{
+                        x_est_, estimator_applied_input_, estimator_nominal_parameters_,
+                        sensor_offsets_, sensor_gravity_});
+                    state_est = {x_est_,P_est_,corrected[2],corrected[3],model[2]};
+                    state_est[1] = P_est_;
+                }
             }
             for (const auto &out : state_est)
                 for (double value : out.nonzeros())
                     if (!std::isfinite(value)) throw std::runtime_error("nonfinite EKF output");
             x_est_ = state_est[0];
             P_est_ = state_est[1];
-            estimator_valid_ = full_observation ? 1.0 : 0.0;
+            estimator_valid_ = use_disturbance_ekf_ && full_observation ? 1.0 : 0.0;
+            navigation_validity_[3] = 1.0;
             estimator_step_ += 1.0;
+            if (use_disturbance_ekf_) disturbance_metadata_.update(node_topics_interface_->now().nanoseconds(), Q_, 12);
             if (!adaptation_prediction.empty())
                 noise_adaptation_.after_correction(adaptation_prediction, corrected, delta_seconds,
                     static_cast<uint64_t>(estimator_step_));
         } catch (const std::exception &error) {
-            noise_adaptation_.before_prediction(Q_, false);
+            x_est_ = previous_state;
+            P_est_ = previous_covariance;
+            estimator_initialized_ = false;
+            navigation_reinitialization_required_ = use_disturbance_ekf_;
+            if (use_disturbance_ekf_) noise_adaptation_.before_prediction(Q_, false);
             navigation_sensors_valid_ = false;
             identification_sample_.reset();
             estimator_valid_ = 0.0;
-            RCLCPP_ERROR(rclcpp::get_logger("BlueRovSystemMultiInterfaceHardware"),
-                         "Disturbance EKF failed: %s", error.what());
-            return hardware_interface::return_type::ERROR;
+            navigation_validity_[3] = 0.0;
+            RCLCPP_ERROR_THROTTLE(rclcpp::get_logger("BlueRovSystemMultiInterfaceHardware"),
+                         *node_topics_interface_->get_clock(), 5000,
+                         "Vehicle state estimator failed: %s", error.what());
+            return hardware_interface::return_type::OK;
         }
         // Integrate the held actuator input over all control cycles, but publish
         // a new endpoint only when all three sensor streams have new data.
         std::array<double,6> applied_wrench{};
         for(int i=0;i<6;++i)applied_wrench[i]=double(estimator_applied_input_(i));
         if(full_observation && identification_sample_.advance(delta_seconds,applied_wrench) && identification_ready) {
-            const Eigen::Vector3d attitude(hw_vehicle_struct.imu_state.roll_unwrap,
-                -hw_vehicle_struct.imu_state.pitch_unwrap,-hw_vehicle_struct.imu_state.yaw_unwrap);
-            const Eigen::Vector3d omega(hw_vehicle_struct.imu_state.angular_vel_x,
-                -hw_vehicle_struct.imu_state.angular_vel_y,-hw_vehicle_struct.imu_state.angular_vel_z);
+            const Eigen::Vector3d attitude(imu_snapshot.roll_unwrap,
+                -imu_snapshot.pitch_unwrap,-imu_snapshot.yaw_unwrap);
+            const Eigen::Vector3d omega(imu_snapshot.angular_vel_x,
+                -imu_snapshot.angular_vel_y,-imu_snapshot.angular_vel_z);
             const Eigen::Vector3d velocity = sensor_mounts_.dvl_to_body * Eigen::Vector3d(
-                hw_vehicle_struct.dvl_state.vx,hw_vehicle_struct.dvl_state.vy,hw_vehicle_struct.dvl_state.vz)
+                dvl_velocity[0],dvl_velocity[1],dvl_velocity[2])
                 - sensor_mounts_.dvl_lever_velocity(omega);
-            identification_sample_.observe(hw_vehicle_struct.depth_from_pressure2 -
+            identification_sample_.observe(pressure_depth -
                 sensor_mounts_.pressure_depth_offset(attitude),
                 {attitude[0],attitude[1],attitude[2]},
                 {velocity[0],velocity[1],velocity[2],omega[0],omega[1],omega[2]});
-            identification_received_ = {imu_received_, pressure_received_, dvl_received_};
+            identification_received_ = sensor_received;
         }
-        // Publish only the coherent, validated sensor snapshot still protected
-        // by dvl_lock. TwistWithCovarianceStamped has no validity flag.
-        if (new_dvl_data_available_ && dvl_fresh) publishDVLVelocity(time);
-        new_dvl_data_available_ = false;
-        imu_lock.unlock();
-        pressure_lock.unlock();
-        dvl_lock.unlock();
         for (std::size_t i = 0; i < 18; ++i)
         {
             P_diag_[i] = double(P_est_(i, i));
-            if (i >= 12) for (int j=0;j<6;++j)
+            if (use_disturbance_ekf_ && i >= 12) for (int j=0;j<6;++j)
                 disturbance_covariance_[6*(i-12)+j]=double(P_est_(i,12+j));
         }
 
         const std::vector<double> x_est_v = dense_vector(x_est_, 18);
         const auto acceleration = dense_vector(state_est[4], 6);
-        for (int i = 0; i < 6; ++i) estimated_disturbance_[i] = x_est_v[12+i];
+        for (int i = 0; i < 6; ++i) estimated_disturbance_[i] = use_disturbance_ekf_ ? x_est_v[12+i] : 0.;
 
         // Update the estimated state in your hardware vehicle struct
         hw_vehicle_struct.estimate_state_.position_x = x_est_v[0];
@@ -1491,7 +1605,7 @@ namespace ros2_control_blue_reach_5
                 // Scale the command_pwm using the rc_direction.
                 // For instance, if rc_direction is -1, this inverts the PWM command.
 
-                const double command = (estimator_valid_ == 1.0 || (manual_control_ && navigation_sensors_valid_)) && std::isfinite(thruster.command_state_.command_pwm)
+                const double command = std::isfinite(thruster.command_state_.command_pwm)
                     ? thruster.command_state_.command_pwm : 1500.0;
                 float scaled_diff_pwm = (command - 1500) * thruster.rc_direction;
 
@@ -1648,12 +1762,12 @@ namespace ros2_control_blue_reach_5
             twist_msg.header.frame_id = hw_vehicle_struct.robot_prefix + "dvl_link";
 
             // Assign DVL velocity data
-            twist_msg.twist.twist.linear.x = hw_vehicle_struct.dvl_state.vx;
-            twist_msg.twist.twist.linear.y = -hw_vehicle_struct.dvl_state.vy;
-            twist_msg.twist.twist.linear.z = -hw_vehicle_struct.dvl_state.vz;
+            twist_msg.twist.twist.linear.x = dvl_valid_velocity_[0];
+            twist_msg.twist.twist.linear.y = -dvl_valid_velocity_[1];
+            twist_msg.twist.twist.linear.z = -dvl_valid_velocity_[2];
 
             // Convert 3x3 covariance to 6x6 and assign
-            twist_msg.twist.covariance = dvl_ros_covariance(hw_vehicle_struct.dvl_state.covariance);
+            twist_msg.twist.covariance = dvl_ros_covariance(dvl_valid_covariance_);
 
             realtime_dvl_velocity_publisher_->unlockAndPublish();
             // RCLCPP_INFO(rclcpp::get_logger("BlueRovSystemMultiInterfaceHardware"), "Published DVL velocity with covariance.");
@@ -1793,6 +1907,27 @@ namespace ros2_control_blue_reach_5
                 "Standard atmosphere reference selected; this is not a measured surface calibration");
     }
 
+    void BlueRovSystemMultiInterfaceHardware::receive_dvl_velocity(
+        const blue::dynamics::DVLVelocityMessage &message,
+        std::chrono::steady_clock::time_point received)
+    {
+        // April 2025 contract: copy every decoded velocity packet, including
+        // invalid pings and a restarted device clock. Metadata is diagnostic.
+        last_dvl_stamp_ = message.time_of_validity;
+        auto &raw = hw_vehicle_struct.dvl_state;
+        raw.altitude=message.altitude; raw.fom=message.fom; raw.format=message.format;
+        raw.status=message.status; raw.time=message.time; raw.covariance=message.covariance;
+        raw.time_of_transmission=message.time_of_transmission; raw.time_of_validity=message.time_of_validity;
+        raw.transducers=message.transducers; raw.type=message.type;
+        raw.velocity_valid=message.velocity_valid;
+        raw.vx=message.vx; raw.vy=message.vy; raw.vz=message.vz;
+        dvl_valid_velocity_={message.vx,message.vy,message.vz};
+        dvl_valid_covariance_=message.covariance;
+        dvl_received_=received;
+        estimator_dvl_new_=true;
+        new_dvl_data_available_=true;
+    }
+
     void BlueRovSystemMultiInterfaceHardware::receive_raw_imu(const sensor_msgs::msg::Imu &message)
     {
         std::lock_guard<std::mutex> lock(imu_mutex_);
@@ -1825,8 +1960,8 @@ namespace ros2_control_blue_reach_5
         Eigen::Matrix3d covariance;
         for (int i=0; i<3; ++i)
             for (int j=0; j<3; ++j)
-                covariance(i,j) = hw_vehicle_struct.dvl_state.covariance.data[3*i+j];
-        if (!hw_vehicle_struct.dvl_state.covariance.valid_velocity_covariance()) return false;
+                covariance(i,j) = dvl_valid_covariance_.data[3*i+j];
+        if (!dvl_valid_covariance_.valid_velocity_covariance()) return false;
         covariance = ((covariance + covariance.transpose())*0.5).eval();
         covariance = (sensor_mounts_.dvl_to_body * covariance * sensor_mounts_.dvl_to_body.transpose()).eval();
         for (int i=0; i<3; ++i)
@@ -1958,8 +2093,9 @@ namespace ros2_control_blue_reach_5
         // Lifecycle callbacks run outside the realtime write loop. Join its publisher
         // first so a queued motion command cannot be sent after the neutral command.
         rt_override_rc_pub_.reset();
-        noise_adaptation_.reset(Q_);
+        if (use_disturbance_ekf_) noise_adaptation_.reset(use_disturbance_ekf_ ? Q_ : ekf_process_covariance_);
         navigation_sensors_valid_ = false;
+        navigation_validity_.fill(0.0);
         estimator_valid_ = 0.0;
         estimator_initialized_ = false;
         if (!override_rc_pub_)
@@ -2024,10 +2160,27 @@ namespace ros2_control_blue_reach_5
         {
             spin_thread_.join();
         }
+        active_model_endpoint_.stop();
         node_topics_interface_.reset();
         executor_.reset();
     }
 
+
+    void BlueRovSystemMultiInterfaceHardware::apply_active_model(const msg::ActiveModel &model)
+    {
+        const bool next_ekf=model.state_estimator=="disturbance_ekf";
+        calibrated_estimator_parameters_.assign(model.vehicle_parameters.begin(),model.vehicle_parameters.end());
+        estimator_nominal_parameters_=casadi::DM(calibrated_estimator_parameters_);
+        std::copy(calibrated_estimator_parameters_.begin(),calibrated_estimator_parameters_.end(),estimator_model_readback_.begin());
+        handover_vehicle_model(use_disturbance_ekf_,next_ekf,x_est_,P_est_);
+        use_disturbance_ekf_=next_ekf;
+        Q_=next_ekf?ekf_process_covariance_:kinematic_vehicle_process_covariance();
+        R_=next_ekf?ekf_measurement_covariance_:kinematic_vehicle_measurement_covariance();
+        noise_adaptation_.reset(use_disturbance_ekf_ ? Q_ : ekf_process_covariance_);
+        estimated_disturbance_.fill(0.);estimator_valid_=0.;
+        disturbance_metadata_.reset();
+
+    }
 } // namespace ros2_control_blue_reach_5
 
 #include "pluginlib/class_list_macros.hpp"

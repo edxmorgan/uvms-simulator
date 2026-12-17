@@ -5,8 +5,8 @@ namespace ros2_control_blue_reach_5 {
 void SimReachSystemMultiInterfaceHardware::clear_identified_model(
     int subsystem) {
   if (subsystem == 0 && identification_ack_[0] == 1.) {
-    estimator_nominal_parameters_ = casadi::DM::vertcat(
-        pack_manipulator_dynamics(default_manipulator_dynamics()));
+    estimator_nominal_parameters_ = calibrated_arm_model_.empty() ? casadi::DM::vertcat(
+        pack_manipulator_dynamics(default_manipulator_dynamics())) : casadi::DM(calibrated_arm_model_);
     for (int j = 0; j < 81; ++j)
       estimator_model_readback_[j] = double(estimator_nominal_parameters_(j));
     // Preserve the joint-state marginal, but do not keep disturbance estimates
@@ -24,10 +24,13 @@ void SimReachSystemMultiInterfaceHardware::clear_identified_model(
       disturbance_covariance_[4 * j + j] = 1;
   }
   if (subsystem == 1)
-    gripper_model_readback_ = {300, 400, 0};
+    gripper_model_readback_ = calibrated_gripper_model_.empty() ? std::array<double,3>{300,400,0} :
+        std::array<double,3>{calibrated_gripper_model_[0],calibrated_gripper_model_[1],calibrated_gripper_model_[2]};
   identification_ack_[3 * subsystem] = 0;
   identification_ack_[3 * subsystem + 1] =
       identification_ack_[3 * subsystem + 2] = -1;
+  if(!calibrated_arm_model_.empty()) identification_ack_[0]=1.;
+  if(!calibrated_gripper_model_.empty()) identification_ack_[3]=1.;
 }
 void SimReachSystemMultiInterfaceHardware::reset_identified_models() {
   for (int j = 0; j < 2; ++j) {
@@ -41,6 +44,9 @@ void SimReachSystemMultiInterfaceHardware::reset_identified_models() {
 }
 void SimReachSystemMultiInterfaceHardware::receive_identified_model(
     const ArmIdentification &m) {
+  return; // Only the active-model registry may commit observer models.
+
+  if (!disturbance_estimator_enabled_ || !calibrated_arm_model_.empty()) return;
   std::lock_guard<std::mutex> lock(simulation_state_mutex_);
   if (m.subsystem != "arm" && m.subsystem != "gripper")
     return;
@@ -80,6 +86,9 @@ void SimReachSystemMultiInterfaceHardware::receive_identified_model(
   identified_model_received_[index] = std::chrono::steady_clock::now();
 }
 void SimReachSystemMultiInterfaceHardware::apply_identified_models() {
+  return; // Active registry models persist independently of identifier heartbeat.
+
+  if (!disturbance_estimator_enabled_ || !calibrated_arm_model_.empty()) return;
   for (int index = 0; index < 2; ++index) {
     const double age =
         std::chrono::duration<double>(std::chrono::steady_clock::now() -

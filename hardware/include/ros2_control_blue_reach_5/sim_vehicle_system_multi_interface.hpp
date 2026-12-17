@@ -1,3 +1,4 @@
+#include "ros2_control_blue_reach_5/active_model.hpp"
 // Copyright (C) 2024 Edward Morgan
 //
 // This program is free software: you can redistribute it and/or modify
@@ -22,6 +23,7 @@
 #include "ros2_control_blue_reach_5/disturbance_receiver.hpp"
 #include <chrono>
 #include <array>
+#include "ros2_control_blue_reach_5/disturbance_state_metadata.hpp"
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
@@ -172,6 +174,9 @@ namespace ros2_control_blue_reach_5
         std::shared_ptr<rclcpp::executors::SingleThreadedExecutor> executor_;
         std::thread spin_thread_;
         std::shared_ptr<rclcpp::Node> node_topics_interface_;
+        ActiveModelEndpoint active_model_endpoint_;
+        void apply_active_model(const msg::ActiveModel &model);
+        casadi::DM ekf_process_covariance_, ekf_measurement_covariance_;
         std::mutex simulation_state_mutex_;
         std::shared_ptr<DisturbanceReceiver> disturbance_receiver_;
         // Completed integration-step identity; reset changes generation.
@@ -205,6 +210,8 @@ namespace ros2_control_blue_reach_5
         casadi::DM R_;     // Derived from the simulated measurement variances
         VehicleDisturbanceNoiseBinding noise_adaptation_;
         casadi::Function estimator_covariance_predict_;
+        bool use_disturbance_ekf_ = false;
+        casadi::Function kinematic_update_, kinematic_gyro_correct_;
         casadi::Function estimator_predict_, estimator_correct_, sensor_correct_, physical_sensor_model_;
         casadi::DM sensor_R_ = casadi::DM::eye(13);
         std::array<double, 6> raw_imu_std_{.001,.001,.001,.01,.01,.01};
@@ -227,6 +234,8 @@ namespace ros2_control_blue_reach_5
         std::normal_distribution<double> sensor_normal_{0.0, 1.0};
         double P_diag_[18];
         std::array<double,36> disturbance_covariance_{};
+        DisturbanceStateMetadata<6> disturbance_metadata_;
+        std::vector<double> calibrated_estimator_parameters_;
         casadi::DM estimator_nominal_parameters_; // Active EKF model, never plant-profile readback
         std::array<double, 33> estimator_model_readback_{};
         rclcpp::Subscription<Identification>::SharedPtr retained_model_subscription_;
@@ -239,6 +248,7 @@ namespace ros2_control_blue_reach_5
         bool estimator_model_net_weight_only_ = false;
         casadi::DM estimator_applied_input_ = casadi::DM::zeros(6, 1);
         double estimator_step_ = 0.0;
+        int64_t estimator_completed_time_ns_{0};
         double estimator_completed_dt_ = 0.0;
         double estimator_valid_ = 0.0;
         std::array<double, 6> estimated_disturbance_{};

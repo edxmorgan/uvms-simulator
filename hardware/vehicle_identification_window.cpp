@@ -30,6 +30,10 @@ LiveWindow::LiveWindow(std::size_t horizon, double max_gap, double integration_s
       !std::isfinite(integration_seconds) || integration_seconds < 0)
     throw std::invalid_argument("Invalid identification window configuration");
 }
+void LiveWindow::set_horizon(std::size_t horizon) {
+  if(horizon<5 || horizon>100000) throw std::invalid_argument("Invalid identification horizon");
+  if(horizon!=horizon_) {horizon_=horizon;reset();}
+}
 void LiveWindow::reset() { rows_.clear(); observations_.clear(); previous_.reset(); older_.reset(); next_row_time_=0.; ++epoch_; }
 bool LiveWindow::push(const Measurement & m) {
   if (!std::isfinite(m.generation) || !std::isfinite(m.step) || !std::isfinite(m.time) ||

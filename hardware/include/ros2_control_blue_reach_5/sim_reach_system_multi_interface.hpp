@@ -1,3 +1,4 @@
+#include "ros2_control_blue_reach_5/active_model.hpp"
 // Copyright (C) 2024 Edward Morgan
 //
 // This program is free software: you can redistribute it and/or modify
@@ -17,6 +18,7 @@
 #define ROS2_CONTROL_BLUE_REACH_5__SIM_REACH_SYSTEM_MULTI_INTERFACE_HPP_
 
 #include <array>
+#include "ros2_control_blue_reach_5/disturbance_state_metadata.hpp"
 #include "ros2_control_blue_reach_5/arm_identification_sample.hpp"
 #include "ros2_control_blue_reach_5/identified_arm_model.hpp"
 #include "ros2_control_blue_reach_5/msg/arm_identification.hpp"
@@ -118,6 +120,8 @@ namespace ros2_control_blue_reach_5
 
     private:
         friend struct ArmEstimatorTestAccess;
+        bool disturbance_estimator_enabled_{false};
+        bool select_state_estimator();
         uvms::arm_identification::Sample identification_sample_;
         using ArmIdentification=ros2_control_blue_reach_5::msg::ArmIdentification;
         void receive_identified_model(const ArmIdentification &message);
@@ -174,6 +178,7 @@ namespace ros2_control_blue_reach_5
         // Four dynamic joints, ordered e/d/c/b: [q(4), dq(4), torque disturbance(4)].
         // The independent gripper retains its existing acceleration filter.
         casadi::DM arm_x_est_, arm_P_est_, arm_Q_, arm_R_;
+        std::vector<double> calibrated_arm_model_, calibrated_gripper_model_;
         casadi::DM estimator_applied_input_, estimator_nominal_parameters_;
         casadi::DM estimator_completed_lock_mask_;
         casadi::DM estimator_lower_limits_, estimator_upper_limits_, estimator_completed_contact_;
@@ -183,13 +188,17 @@ namespace ros2_control_blue_reach_5
         std::array<double, 4> estimator_joint_locked_{};
         std::array<double, 4> estimated_disturbance_{};
         std::array<double, 4> disturbance_variance_{};
-        std::array<double, 16> disturbance_covariance_{}; // row-major arm edcb
+        std::array<double, 16> disturbance_covariance_{};
+        DisturbanceStateMetadata<4> disturbance_metadata_; // row-major arm edcb
         std::array<double, 81> estimator_model_readback_{};
         double estimator_step_{0.0};
         double estimator_valid_{0.0};
+        int64_t estimator_completed_time_ns_{0};
         double estimator_completed_dt_{0.0};
 
         std::shared_ptr<rclcpp::Node> node_frames_interface_;
+        ActiveModelEndpoint active_model_endpoint_;
+        void apply_active_model(const msg::ActiveModel &model);
         std::shared_ptr<rclcpp::executors::SingleThreadedExecutor> executor_;
         std::thread spin_thread_;
         std::mutex simulation_state_mutex_;

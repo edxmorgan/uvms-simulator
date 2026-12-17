@@ -15,6 +15,9 @@
   <xacro:arg name="world_frame" default="world"/>
   <xacro:arg name="environment_scene_file" default=""/>
   <xacro:arg name="use_dvl" default="false"/>
+  <xacro:arg name="state_estimator" default="kinematic_kalman"/>
+  <!-- Rejected obsolete spelling, not a second estimator selector. -->
+  <xacro:arg name="vehicle_state_estimator" default=""/>
   <xacro:arg name="sim_startup_pause" default="false"/>
   <xacro:arg name="manual_control" default="false"/>
   <xacro:arg name="dvl_host" default="192.168.2.95"/>
@@ -36,6 +39,15 @@
   <xacro:property name="dvl_host" value="$(arg dvl_host)"/>
   <xacro:property name="dvl_port" value="$(arg dvl_port)"/>
   <xacro:property name="robot_name" value="$(arg robot_name)"/>
+  <xacro:property name="obsolete_vehicle_estimator" value="$(arg vehicle_state_estimator)"/>
+  <xacro:if value="${obsolete_vehicle_estimator != ''}">
+    <xacro:property name="invalid_estimator_selection" lazy_eval="false"
+      value="${xacro.fatal('vehicle_state_estimator was removed; use the single global state_estimator option instead')}"/>
+  </xacro:if>
+  <xacro:if value="${use_manipulator_hardware and '$(arg state_estimator)' == 'disturbance_ekf'}">
+    <xacro:property name="unsupported_estimator_selection" lazy_eval="false"
+      value="${xacro.fatal('state_estimator:=disturbance_ekf is unsupported with physical manipulator hardware; use state_estimator:=kinematic_kalman or simulated manipulator hardware')}"/>
+  </xacro:if>
 
   <!-- Define constants -->
   <xacro:property name="d_min" value="1.0"/>
@@ -80,6 +92,7 @@
 
     <xacro:robot_system_multi_interface
       name="${prefix}ReachSystemMultiInterface"
+      state_estimator="$(arg state_estimator)"
       prefix="${prefix}"
       serial_port="${serial_port}"
       state_update_frequency="${state_update_frequency}"
@@ -89,6 +102,7 @@
 
     <xacro:vehicle_system_multi_interface
       name="${prefix}BlueSystemMultiInterface"
+      state_estimator="$(arg state_estimator)"
       prefix="${prefix}"
       serial_port="${serial_port}"
       state_update_frequency="${state_update_frequency}"
@@ -126,6 +140,7 @@
 
     <xacro:robot_system_multi_interface
       name="real_ReachSystemMultiInterface"
+      state_estimator="$(arg state_estimator)"
       prefix="${prefix}"
       serial_port="${serial_port}"
       state_update_frequency="${state_update_frequency}"
@@ -139,6 +154,7 @@
       serial_port="${serial_port}"
       state_update_frequency="${state_update_frequency}"
       use_hardware="${use_vehicle_hardware}"
+      state_estimator="$(arg state_estimator)"
       manual_control="$(arg manual_control)"
       world_frame_id="base_link"
       body_frame_id="${prefix}base_link"

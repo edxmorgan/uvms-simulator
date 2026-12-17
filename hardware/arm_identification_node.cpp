@@ -1,3 +1,4 @@
+#include "ros2_control_blue_reach_5/msg/active_model.hpp"
 #include "ros2_control_blue_reach_5/arm_identifier.hpp"
 #include "ros2_control_blue_reach_5/msg/arm_identification.hpp"
 #include <algorithm>
@@ -9,6 +10,7 @@
 #include <std_msgs/msg/string.hpp>
 #include <std_srvs/srv/trigger.hpp>
 #include <thread>
+#include <future>
 #include <unordered_map>
 
 using namespace std::chrono_literals;
@@ -19,7 +21,10 @@ public:
   ArmIdentificationNode() : Node("arm_identification") {
     joint_ = declare_parameter<std::string>("joint", "robot_1__arm_IOs");
     hardware_ = declare_parameter("hardware_measurements", false);
-    enabled_ = declare_parameter("auto_start", true);
+    auto_start_ = declare_parameter("auto_start", false);
+    enabled_ = false;
+    model_application_ = declare_parameter<std::string>("state_estimator", "kinematic_kalman") == "disturbance_ekf";
+    if(model_application_) auto_start_=false;
     if(hardware_) {
       auto context=declare_parameter<std::vector<double>>("hardware_context",
         {0.,0.,9.81,.19,0.,-.12,3.14159,0.,0.,0.,0.,0.,0.,0.,0.});
@@ -28,10 +33,17 @@ public:
       std::copy(context.begin(),context.end(),hardware_context_.begin());
       RCLCPP_INFO(get_logger(), "Hardware arm identification: observation only; current-derived torque; EKF and controller application disabled");
     }
+    active_model_subscription_=create_subscription<ros2_control_blue_reach_5::msg::ActiveModel>(
+      "/active_model/"+joint_.substr(0,joint_.size()-8),rclcpp::QoS(1).transient_local(),
+      [this](ros2_control_blue_reach_5::msg::ActiveModel::ConstSharedPtr m){
+        std::lock_guard<std::mutex> lock(mutex_);
+        model_application_=m->state_estimator=="disturbance_ekf";
+        if(model_application_){enabled_=false;reset_=true;++revision_;queue_.clear();cv_.notify_one();}
+      });
     support_ = declare_parameter("integration_seconds", 2.);
     gap_ = declare_parameter("max_gap", .15);
     min_sliding_speed_ = declare_parameter("min_sliding_speed", .005);
-    arm_config_.horizon = declare_parameter("arm_horizon", 1200);
+    arm_config_.horizon = declare_parameter("arm_horizon", 600);
     arm_config_.residual_scale = declare_parameter("arm_residual_scale", .03);
     arm_config_.min_information = declare_parameter("min_information", 1e-5);
     arm_config_.validation_seconds =
@@ -61,6 +73,13 @@ public:
            command](const std_srvs::srv::Trigger::Request::SharedPtr,
                     std_srvs::srv::Trigger::Response::SharedPtr response) {
             std::lock_guard<std::mutex> lock(mutex_);
+            if(command=="start" && model_application_) {
+              response->success=false;response->message="Calibration requires state_estimator:=kinematic_kalman";return;
+            }
+            if(command=="start" && !solver_ready_) {
+              response->success=false;response->message=solver_detail_;
+              return;
+            }
             enabled_ = command == "start";
             reset_ = true;
             ++revision_;
@@ -79,6 +98,10 @@ public:
           receive(*m);
         });
     timer_ = create_wall_timer(1s, [this]() { publish(); });
+    preflight_ = std::async(std::launch::async,[this]() {
+      ai::Identifier arm(arm_config_), gripper(gripper_config_);
+      arm.preflight();gripper.preflight();
+    });
     worker_ = std::thread([this]() { work(); });
   }
   ~ArmIdentificationNode() override {
@@ -88,6 +111,7 @@ public:
       cv_.notify_one();
     }
     worker_.join();
+    if(preflight_.valid()) preflight_.wait();
   }
 
 private:
@@ -136,6 +160,8 @@ private:
                      std::isfinite(input.sample.valid[k]);
           std::lock_guard<std::mutex> lock(mutex_);
           if (!finite) {
+            RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000,
+                "Nonfinite identification packet; measurement evidence cleared");
             queue_.clear();
             reset_ = true;
             ++revision_;
@@ -157,6 +183,8 @@ private:
           if (!enabled_)
             return;
           if (queue_.size() >= 500) {
+            RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000,
+                "Identification input queue overflow; measurement evidence cleared");
             queue_.clear();
             reset_ = true;
             ++revision_;
@@ -216,6 +244,9 @@ private:
         }
         if (s.time != last_time) {
           if (last_time >= 0 && s.time - last_time > gap_) {
+            RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000,
+                "Identification observation gap %.6f s exceeds %.6f s; measurement evidence cleared",
+                s.time-last_time, gap_);
             ++epoch;
             window.reset();
             arm.reset();
@@ -252,6 +283,10 @@ private:
   }
   void publish() {
     std::lock_guard<std::mutex> lock(mutex_);
+    if(preflight_.valid() && preflight_.wait_for(0s)==std::future_status::ready) {
+      try {preflight_.get();solver_ready_=true;solver_detail_.clear();enabled_=auto_start_ && !model_application_;}
+      catch(const std::exception &error) {solver_detail_=error.what();}
+    }
     bool fresh = std::chrono::steady_clock::now() - last_measurement_ < 1s;
     auto message = [&](const ai::Result &r, const std::string &subsystem) {
       Message m;
@@ -269,14 +304,15 @@ private:
       m.applied = !hardware_ && r.valid && acknowledgement_[ack] == 1 &&
                   acknowledgement_[ack + 1] == double(epoch_) &&
                   acknowledgement_[ack + 2] == r.accepted_time;
+      m.detail=solver_ready_?r.detail:solver_detail_;
       m.status =
-          !enabled_ ? "stopped"
+          !solver_ready_ ? (preflight_.valid()?"checking_solver":"solver_unavailable")
+          : !enabled_ ? "stopped"
           : !fresh  ? "waiting for fresh measurements"
           : !supported_
               ? "requires uncoupled arm, zero payload and no Stribeck friction"
               : r.status;
       if(hardware_ && subsystem=="gripper") m.status="hardware gripper identification not qualified";
-      m.detail = r.detail;
       m.rows = r.rows;
       m.information_rank = r.rank;
       m.information_dimensions = r.dimensions;
@@ -315,16 +351,18 @@ private:
               "; rank=" + std::to_string(m.information_rank) + "/" +
               std::to_string(m.information_dimensions)) +
              "; model=" + (m.retained_valid ? "valid" : "not validated") +
-             (hardware_ ? "; observation only; EKF unchanged"
-              : m.applied          ? "; EKF: identified model applied"
-              : m.retained_valid ? "; EKF: new model pending acknowledgement"
-                                 : "; EKF: awaiting validated model") +
+             (model_application_ ? "; EKF uses calibrated startup model; calibration disabled"
+                                 : "; observation only; selected estimator unchanged") +
              (m.detail.empty() ? "" : "; " + m.detail);
     };
     summary.data = label(arm) + " | " + label(gripper);
     summary_pub_->publish(summary);
   }
-  bool hardware_ = false;
+  rclcpp::Subscription<ros2_control_blue_reach_5::msg::ActiveModel>::SharedPtr active_model_subscription_;
+  bool hardware_ = false, model_application_ = false;
+  bool solver_ready_=false, auto_start_=false;
+  std::string solver_detail_="Checking MOSEK runtime and license";
+  std::future<void> preflight_;
   std::array<double,15> hardware_context_{};
   std::string joint_;
   double support_, gap_, min_sliding_speed_;

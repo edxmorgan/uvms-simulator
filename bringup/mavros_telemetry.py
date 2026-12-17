@@ -15,7 +15,7 @@ class MavrosTelemetry(Node):
         super().__init__('mavros_telemetry', **kwargs)
         namespace = self.declare_parameter('mavros_namespace', '/mavros').value.rstrip('/')
         attitude = float(self.declare_parameter('attitude_rate_hz', 200.0).value)
-        pressure = float(self.declare_parameter('pressure_rate_hz', 10.0).value)
+        pressure = float(self.declare_parameter('pressure_rate_hz', 100.0).value)
         raw_imu = float(self.declare_parameter('raw_imu_rate_hz', 200.0).value)
         self.refresh_s = float(self.declare_parameter('refresh_seconds', 60.0).value)
         if not all(math.isfinite(x) and x > 0 for x in (attitude, pressure, raw_imu, self.refresh_s)):
@@ -27,6 +27,7 @@ class MavrosTelemetry(Node):
         self.pending = None
         self.pending_since = 0.0
         self.index = 0
+        self.accepted = set()
         self.next_attempt = 0.0
         self.subscription = self.create_subscription(
             State, namespace + '/state', self.on_state, qos_profile_sensor_data)
@@ -39,6 +40,7 @@ class MavrosTelemetry(Node):
             self.pending.cancel()
         self.pending = None
         self.index = 0
+        self.accepted = set()
         self.next_attempt = 0.0
 
     def on_state(self, msg):
@@ -62,15 +64,18 @@ class MavrosTelemetry(Node):
                     accepted = False
                 self.pending = None
                 if accepted:
-                    self.index += 1
-                    if self.index == len(self.rates):
+                    self.accepted.add(self.rates[self.index][0])
+                    self.index = (self.index + 1) % len(self.rates)
+                    if len(self.accepted) == len(self.rates):
                         self.get_logger().info(
                             f'Telemetry requests accepted: attitude={self.rates[0][1]:g} Hz, '
                             f'pressure={self.rates[1][1]:g} Hz, raw IMU={self.rates[2][1]:g} Hz '
                             '(delivered rates depend on firmware)')
                         self.next_attempt = now + self.refresh_s
                 else:
-                    self.get_logger().warning('Telemetry rate request rejected; retrying in 3 seconds')
+                    self.accepted.discard(self.rates[self.index][0])
+                    self.index = (self.index + 1) % len(self.rates)
+                    self.get_logger().warning('Telemetry rate request rejected; trying the next stream in 3 seconds')
                     self.next_attempt = now + 3.0
                 return
             if now - self.pending_since > 5.0:
@@ -78,14 +83,16 @@ class MavrosTelemetry(Node):
                 self.pending.cancel()
                 self.pending = None
                 self.next_attempt = now + 3.0
-                self.get_logger().warning('Telemetry rate request timed out; retrying in 3 seconds')
+                self.accepted.discard(self.rates[self.index][0])
+                self.index = (self.index + 1) % len(self.rates)
+                self.get_logger().warning('Telemetry rate request timed out; trying the next stream in 3 seconds')
             return
         if now < self.next_attempt:
             return
         # Refresh also covers a fast autopilot/MAVROS restart whose disconnect
         # event was missed. Never modify persistent autopilot SRx parameters.
-        if self.index == len(self.rates):
-            self.index = 0
+        if len(self.accepted) == len(self.rates):
+            self.accepted.clear()
         mid, rate = self.rates[self.index]
         self.pending = self.client.call_async(
             MessageInterval.Request(message_id=mid, message_rate=rate))

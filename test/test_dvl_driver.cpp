@@ -117,21 +117,20 @@ TEST(DVLDriver, StopUnblocksIdleReadAndCallbackCanBeReplaced) {
   sender.get();
 }
 
-TEST(DVLMessage, RejectsInvalidTimestampsAndCovarianceBeforeAcceptance) {
+TEST(DVLMessage, April2025PacketConversionDoesNotAddAcceptanceGates) {
   using blue::dynamics::DVLVelocityMessage;
-  auto good = sample();
-  EXPECT_NO_THROW(DVLVelocityMessage::from_json(good));
-  for (const auto &stamp : {nlohmann::json(1.5), nlohmann::json(-1), nlohmann::json(true),
-                           nlohmann::json(std::numeric_limits<unsigned long long>::max())}) {
-    auto invalid = good;
-    invalid["time_of_validity"] = stamp;
-    EXPECT_THROW(DVLVelocityMessage::from_json(invalid), std::invalid_argument);
+  auto packet = sample();
+  for (const auto &stamp : {nlohmann::json(1.5), nlohmann::json(-1), nlohmann::json(0)}) {
+    packet["time_of_validity"] = stamp;
+    packet["covariance"] = {{0.,0.,0.},{0.,0.,0.},{0.,0.,0.}};
+    EXPECT_NO_THROW(DVLVelocityMessage::from_json(packet));
+    packet["velocity_valid"] = false;
+    EXPECT_NO_THROW(DVLVelocityMessage::from_json(packet));
   }
-  auto invalid = good;
-  invalid["time_of_validity"] = 10000000;
-  invalid["covariance"] = {{-1.,0.,0.},{0.,1.,0.},{0.,0.,1.}};
-  EXPECT_THROW(DVLVelocityMessage::from_json(invalid), std::invalid_argument);
-  invalid["velocity_valid"] = false;
-  invalid["covariance"] = {{0.,0.,0.},{0.,0.,0.},{0.,0.,0.}};
-  EXPECT_NO_THROW(DVLVelocityMessage::from_json(invalid));
+  packet["velocity_valid"] = true;
+  packet["covariance"] = {{-1.,0.,0.},{0.,1.,0.},{0.,0.,1.}};
+  EXPECT_NO_THROW(DVLVelocityMessage::from_json(packet));
+  // Required JSON fields/shapes remain the original protocol contract.
+  packet.erase("vx");
+  EXPECT_THROW(DVLVelocityMessage::from_json(packet), nlohmann::json::out_of_range);
 }

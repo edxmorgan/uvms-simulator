@@ -1,3 +1,4 @@
+#include "ros2_control_blue_reach_5/active_model.hpp"
 // Copyright (C) 2024 Edward Morgan
 //
 // This program is free software: you can redistribute it and/or modify
@@ -17,6 +18,7 @@
 #define ROS2_CONTROL_BLUE_REACH_5__REACH_SYSTEM_MULTI_INTERFACE_HPP_
 
 #include <chrono>
+#include "ros2_control_blue_reach_5/disturbance_state_metadata.hpp"
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -40,6 +42,7 @@
 #include "ros2_control_blue_reach_5/visibility_control.h"
 
 #include "ros2_control_blue_reach_5/driver.hpp"
+#include <optional>
 #include "ros2_control_blue_reach_5/serial_budget.hpp"
 #include "ros2_control_blue_reach_5/command_safety.hpp"
 #include "ros2_control_blue_reach_5/hardware_arm_observer.hpp"
@@ -132,15 +135,18 @@ namespace ros2_control_blue_reach_5
 
   private:
     friend struct ReachLifecycleTestAccess;
+    bool disturbance_estimator_enabled_{false};
+    bool select_state_estimator();
     // ReachComms comms_;
     Config cfg_;
     SerialBudget serial_budget_;
     std::vector<std::string> joint_names_;
     std::vector<std::string> claimed_modes_;
     std::vector<JointFeedbackClock> feedback_clocks_;
-    JointFeedbackClock::Clock::time_point activated_at_{};
-    bool feedback_fault_{false};
+    bool command_fault_{false};
+    bool feedback_dropout_{false};
     HardwareArmObserver arm_observer_;
+        DisturbanceStateMetadata<4> disturbance_metadata_;
     std::unique_ptr<HardwareArmObserverWorker> arm_observer_worker_;
     uvms::arm_identification::HardwareMeasurements identification_;
     uvms::arm_identification::Sample identification_snapshot_;
@@ -184,6 +190,9 @@ namespace ros2_control_blue_reach_5
     std::vector<std::array<double, 3>> P_diag_list_; // cached diagonals for quick inspection
 
     std::shared_ptr<rclcpp::Node> node_frames_interface_;
+        ActiveModelEndpoint active_model_endpoint_;
+        void apply_active_model(const msg::ActiveModel &model);
+        std::vector<double> active_arm_model_;
     std::shared_ptr<rclcpp::executors::SingleThreadedExecutor> executor_;
     std::thread spin_thread_;
 
@@ -232,13 +241,43 @@ namespace ros2_control_blue_reach_5
      * @param freq The frequency (Hz) that the interface should poll the current robot state at.
      */
 
-    void pollState(int freq) const;
+    struct JointOutput {
+      mode_level_t mode{mode_level_t::MODE_DISABLE};
+      alpha::driver::DeviceId device{};
+      double value{};
+    };
+    using OutputBatch = std::array<JointOutput, 5>;
+    struct PendingOutput {
+      OutputBatch joints;
+      uint64_t generation;
+    };
+    struct ModeTransition {
+      std::array<bool, 5> changed{};
+      std::array<alpha::driver::DeviceId, 5> devices{};
+      uint64_t generation{};
+    };
+    std::mutex mailbox_mutex_;
+    std::optional<PendingOutput> pending_output_;
+    std::optional<ModeTransition> pending_transition_;
+    std::atomic<uint64_t> output_generation_{0};
+    std::atomic<bool> mode_transition_pending_{false};
+    SerialBudget::Clock::time_point output_stamp_{};
+    void submit_output(const OutputBatch &output);
+    // Lifecycle transitions serialize with worker dispatch, never with write().
+    std::mutex dispatch_mutex_;
+    std::atomic<bool> inhibit_motion_{false};
+    void clear_pending_output();
+    void send_pending_output();
+    void send_pending_transition();
+    void send_requested_disable();
+    std::atomic<bool> disable_requested_{false};
+    std::atomic<bool> disable_completed_{true};
+    void pollState(int freq);
     void stop_background_work() noexcept;
 
     // Driver things
     alpha::driver::Driver driver_;
     std::thread state_request_worker_;
-    mutable std::atomic<int64_t> poll_started_ns_{0}, poll_finished_ns_{0};
     std::atomic<bool> running_{false};
     bool driver_started_{false};
     bool feedback_callbacks_registered_{false};

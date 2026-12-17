@@ -48,8 +48,19 @@ Driver transport behavior
 The arm transport validates COBS framing, CRC and packet size before dispatch.
 Receive/disconnect and transmit failures latch until reconnection; arm command
 writes report a hardware error when the transport fails. Reconfiguring the arm
-retains one feedback subscription per packet type. Serial writes still use
-blocking I/O, so backpressure can delay command delivery and shutdown.
+uses one feedback subscription per packet type. The controller hands the newest
+joint-command batch to a transport worker. New commands replace queued ones.
+The worker discards batches older than 50 ms and defers periodic traffic while
+more than 57 bytes await transmission in the host queue. Each packet write
+has a 20 ms retry deadline. A host write does not confirm device receipt.
+
+Missing, invalid, or stale feedback on any claimed joint (500 ms freshness
+limit) inhibits motion and requests hardware deactivation. The transport worker
+sends a broadcast disable while polling and state publication continue. The
+controller-manager write cycle does not join these workers. Fresh replies alone
+do not rearm the driver. Explicit reactivation requires fresh joint feedback,
+a healthy connection, and a completed disable transition. Physical stopping time
+under loss of communication requires a separate device-level test.
 
 The DVL transport skips malformed JSON or sensor messages and limits each input
 frame to 64 KiB. EOF or an oversized frame stops the connection; an explicit
@@ -85,23 +96,54 @@ the wrong forward/reverse direction, use the thruster ``direction`` parameter in
 ``description/ros2_control/vehicle_system_multi_interface.ros2_control.xacro``.
 Set it to ``1`` or ``-1`` to match the diagram.
 
+State estimator selection
+-------------------------
+
+One launch option selects estimation for every vehicle and arm component,
+including physical hardware and every simulated robot:
+``state_estimator:=kinematic_kalman`` (the default) or
+``state_estimator:=disturbance_ekf`` (uses the validated shared active model;
+never used during calibration). In simulation, a missing validated active model
+starts kinematic Kalman until calibration and menu Apply are complete. Model
+versions can be applied and the simulated estimator switched through the menu;
+manual report-path launch arguments are not required.
+The disturbance mode is unsupported when ``use_manipulator_hardware:=true``:
+startup rejects that combination because native manipulator disturbance feedback
+has not been validated. Use the default kinematic mode for any physical arm.
+The obsolete ``vehicle_state_estimator`` option is rejected; it is not an alias.
+
+The default vehicle estimator restores the constant-acceleration filter from
+``931eebb`` and ``9295269``:
+18 states for pose, body velocity and body acceleration, with the original
+initial covariance and discrete process/measurement noise. Missing or repeated
+measurements are excluded from correction, including invalid dry DVL readings.
+Current sensor-frame and mount-offset conversions remain in effect.
+
+Vehicle tracking distinguishes the latest DVL ping from the last accepted
+velocity observation. Invalid pings are not measurements of zero velocity and
+cannot overwrite a pending valid velocity/covariance or refresh its receipt
+clock. Each accepted observation is fused once. Navigation may predict through
+a brief rejected ping within the existing ``dvl_timeout_s`` budget (0.5 seconds
+by default). If no valid observation has been received, or its age exceeds that
+budget, vehicle tracking is stopped and requires a new explicit execution action
+after feedback recovers. IMU, pressure and numerical-estimator validity remain
+independent requirements. Disturbance and identification qualification additionally
+require the latest full sensor set; bounded navigation prediction does not qualify
+a disturbance estimate. Navigation fault messages name the unavailable inputs.
+
+The default arm estimator uses the per-joint kinematic Kalman filters. The
+default mode does not produce disturbance estimates; acceleration states are
+never published as wrench estimates. Select ``state_estimator:=disturbance_ekf``
+to enable the dynamics/disturbance estimators for configurations without a
+physical arm.
+
 Arm disturbance EKF
 -------------------
 
-The hardware observer uses fresh joint position, velocity and current-derived
-torque for joints e, d, c and b. It runs in shadow mode: disturbance compensation
-is disabled and ``estimator_disturbance_observable.*`` remains zero. Check
-``estimator_valid`` for freshness; it does not establish physical accuracy.
-Its numerical update runs in a worker with one pending snapshot, outside the
-200 Hz hardware read callback. New snapshots replace pending ones rather than
-building a backlog. Integration still uses the serial sample timestamps; repeated
-packets are not assimilated twice. Completed diagnostics are copied without waiting
-and invalidated after 150 ms of feedback age. Activation/deactivation joins and
-restarts the worker so a previous session cannot publish a late result. The
-controller-facing joint filters remain in the read callback.
-
-Calibrate current-to-torque conversion and verify known-load recordings before
-using estimates. Joint stops invalidate observations.
+Simulated arms support the disturbance estimator. Physical arms reject this
+selection rather than presenting an unvalidated shadow observer as available
+disturbance feedback. Native support requires calibrated current-to-torque
+conversion and independent validation with known loads before it can be enabled.
 
 Architecture & HIL Presentation
 -------------------------------
@@ -121,8 +163,9 @@ of the same packet do not provide new evidence. The hardware uses
 filter in ``Floating-KinDyn-Graph/usage/joint_ekf.ipynb``. Build and restart the
 hardware process together when updating this export and its caller.
 
-This corrects a repeated-measurement defect that reproduced original Ours
-oscillation in a nominal multirate test. It does not change Ours' gains or law,
+This corrects a repeated-measurement defect that reproduced oscillation in the
+former non-unified controller during a nominal multirate test. It does not
+change controller gains or the control law,
 enable shadow-observer compensation, or relax missing-feedback faults. The current controller adapters are described in simlab's
 ``docs/oges_settling.rst``. Physical performance requires a fresh recording
 after restart.
@@ -159,8 +202,8 @@ budget fault execution instead of silently integrating a discontinuity. This
 is an admission bound, not a claim of stability for arbitrary sample intervals.
 Timing continues while idle/paused, so Execute does not integrate idle time.
 Vehicle, arm, hold and reference replay share this interval. PID arm validates
-it before mutating its integral; Ours load adaptation consumes the same supplied
-interval. Recorded kinematics includes ``controller_interval_sec`` separately
+it before mutating its integral; the unified Namor adapters validate the same
+supplied interval. Recorded kinematics includes ``controller_interval_sec`` separately
 from plant telemetry.
 
 On control exceptions (including arm hold), feedback loss or command-controller

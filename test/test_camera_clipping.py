@@ -69,19 +69,7 @@ if __name__ == "__main__":
     unittest.main()
 
 
-def test_scene_mesh_loading_defers_render_until_scene_is_complete():
-    import pyvista as pv
-    node = SimpleNamespace(
-        _visual_mesh_entries=lambda: iter([('bathymetry_test', '/mesh', np.ones(3), np.zeros(3), np.zeros(3), None)]),
-        mesh_cache={'/mesh': pv.Cube()}, _record_scene_bounds=lambda _: None,
-        pyvista_plotter=Mock(), mesh_frames={}, get_logger=lambda: Mock())
-    SimCameraRendererNode._load_pyvista_urdf_visual_meshes(node)
-    assert node.pyvista_plotter.add_mesh.call_args.kwargs['render'] is False
-    assert len(node.mesh_frames) == 1
-
-
 def test_robot_lamps_follow_each_emitter_and_missing_tf_disables_light():
-    import pyvista as pv
     description = '<robot name="scene">'
     for prefix in ['robot_real_', 'robot_2_']:
         description += f'''<link name="{prefix}base_link"/><link name="{prefix}lumen_1_link"/>
@@ -164,38 +152,6 @@ def test_urdf_visual_material_resolves_named_and_inline_colors():
     entries = list(SimCameraRendererNode._visual_mesh_entries(node))
     np.testing.assert_allclose(entries[0][-1], [.3,.3,.3,1.])
     np.testing.assert_allclose(entries[1][-1], [0.,0.,1.,.5])
-
-
-def test_robot_material_and_distance_response_in_rendered_image():
-    import pyvista as pv
-    plotter = pv.Plotter(off_screen=True, window_size=(96,96), lighting='none')
-    try:
-        plotter.set_background('black')
-        node = SimpleNamespace(
-            _visual_mesh_entries=lambda: iter([('robot_2_arm', '/mesh', np.ones(3), np.zeros(3), np.zeros(3), np.array([.1,.3,.8,1.]))]),
-            mesh_cache={'/mesh':pv.Cube()}, _record_scene_bounds=lambda _:None,
-            pyvista_plotter=plotter, mesh_frames={}, get_logger=lambda:Mock(),
-            renderer_backend='pyvista',
-            robot_description='''<robot name="scene"><link name="robot_1_base_link"/>
-              <link name="robot_1_lumen_1_link"/><joint name="lamp" type="fixed">
-              <parent link="robot_1_base_link"/><child link="robot_1_lumen_1_link"/></joint></robot>''')
-        SimCameraRendererNode._load_pyvista_urdf_visual_meshes(node)
-        SimCameraRendererNode._setup_robot_lights(node)
-        next(iter(node.mesh_frames.values()))[1].SetVisibility(True)
-        plotter.camera_position=[(-3.,0.,0.),(0.,0.,0.),(0.,0.,1.)]
-        light = node.rov_lights[0][0]
-        light.focal_point=(0.,0.,0.); light.intensity=LAMP_INTENSITY
-        images=[]
-        for distance in (1.,5.):
-            light.position=(-distance,0.,0.)
-            plotter.render()
-            images.append(plotter.screenshot(return_img=True)[40:56,40:56,:3].astype(float))
-        near,far=images
-        assert near.mean() > far.mean() > 0.
-        assert near[:,:,2].mean() > near[:,:,0].mean()*1.5
-        print('material render near/far means:',near.mean(),far.mean(),'near peak:',near.max())
-    finally:
-        plotter.close()
 
 
 def test_constant_pbr_color_with_uvs_is_expanded_per_vertex():

@@ -1,3 +1,4 @@
+#include "ros2_control_blue_reach_5/msg/active_model.hpp"
 #include "ros2_control_blue_reach_5/vehicle_identifier.hpp"
 #include "ros2_control_blue_reach_5/msg/vehicle_identification.hpp"
 #include <control_msgs/msg/dynamic_joint_state.hpp>
@@ -20,17 +21,28 @@ class VehicleIdentificationNode : public rclcpp::Node {
   VehicleIdentificationNode():Node("vehicle_identification") {
     rcl_interfaces::msg::ParameterDescriptor fixed;fixed.read_only=true;
     hardware_=declare_parameter("hardware_measurements",false,fixed);
+    model_application_=declare_parameter<std::string>("state_estimator","kinematic_kalman",fixed)=="disturbance_ekf";
     confirmed_=hardware_?
       declare_parameter("confirm_hardware_thrust_calibration_zero_current_uncoupled",false,fixed):
       declare_parameter("confirm_sim_effort_zero_current_uncoupled",false,fixed);
     joint_=declare_parameter<std::string>("joint","robot_1_IOs",fixed);
+    active_model_subscription_=create_subscription<ros2_control_blue_reach_5::msg::ActiveModel>(
+      "/active_model/"+joint_.substr(0,joint_.size()-3),rclcpp::QoS(1).transient_local(),
+      [this](ros2_control_blue_reach_5::msg::ActiveModel::ConstSharedPtr m){
+        model_application_=m->state_estimator=="disturbance_ekf";
+        if(model_application_)enabled_=false;
+      });
     auto bounds=declare_parameter<std::vector<double>>("weight_bounds",{},fixed);
     if(bounds.size()!=2)throw std::invalid_argument("Configure independent weight_bounds [min,max]");
     lower_=bounds[0];upper_=bounds[1];
     budget_=declare_parameter("budget_seconds",.5,fixed);
     gap_=declare_parameter("max_gap",.25,fixed);
     period_=declare_parameter("fit_period",1.,fixed);
-    int horizon=declare_parameter("horizon",300,fixed);
+    int horizon=declare_parameter("horizon",1000,fixed);
+    effective_horizon_=horizon;
+    collection_seconds_=declare_parameter("collection_seconds",100.,fixed);
+    if(!std::isfinite(collection_seconds_) || collection_seconds_<0.)
+      throw std::invalid_argument("collection_seconds must be finite and nonnegative");
     if(horizon<5 || horizon>100000 || !std::isfinite(period_) || period_<=0)
       throw std::invalid_argument("Invalid horizon/fit period");
     window_=std::make_unique<vi::LiveWindow>(horizon,gap_,
@@ -53,7 +65,7 @@ class VehicleIdentificationNode : public rclcpp::Node {
     retention_config.change_blocks=declare_parameter("retention_change_blocks",retention_config.change_blocks,fixed);
     retention_=std::make_unique<vi::ModelRetention>(retention_config,lower_==upper_);
     identifier_=std::make_unique<vi::Identifier>(lower_,upper_,budget_,retention_config.residual_scales);
-    auto_start_=declare_parameter("auto_start",false,fixed);
+    auto_start_=declare_parameter("auto_start",false,fixed) && !model_application_;
     publisher_=create_publisher<Diagnostic>("/vehicle_identification/"+joint_+"/candidate",10);
     const auto base="/vehicle_identification/"+joint_+"/";
     summary_publisher_=create_publisher<std_msgs::msg::String>(base+"summary",
@@ -69,8 +81,9 @@ class VehicleIdentificationNode : public rclcpp::Node {
               preflight_=std::async(std::launch::async,[this](){identifier_->preflight();});
             }
           } else if(command=="start") {
+            if(model_application_) {response->success=false;response->message="Calibration requires state_estimator:=kinematic_kalman";return;}
             if(!solver_ready_) {response->success=false;response->message=status_+": "+detail_;return;}
-            if(!enabled_) {window_->reset();enabled_=true;status_="waiting_for_valid_window";detail_.clear();}
+            if(!enabled_) {window_->reset();rate_configured_=false;enabled_=true;status_="waiting_for_valid_window";detail_.clear();}
           } else if(command=="stop" || command=="reset") {
             // Epoch invalidation prevents an in-flight worker from publishing an old candidate.
             auto_start_=false;enabled_=false;window_->reset();
@@ -86,13 +99,15 @@ class VehicleIdentificationNode : public rclcpp::Node {
       "/dynamic_joint_states",rclcpp::SensorDataQoS(),
       [this](control_msgs::msg::DynamicJointState::ConstSharedPtr message){receive(*message);});
     timer_=create_wall_timer(20ms,[this](){tick();});
-    RCLCPP_INFO(get_logger(),"Native MOSEK estimator: %s; retained models feed simulation EKF only",status_.c_str());
+    RCLCPP_INFO(get_logger(),"Native MOSEK identifier: %s; observation only; validated reports admit later EKF startup",status_.c_str());
   }
   ~VehicleIdentificationNode() override {
     if(preflight_.valid())preflight_.wait();
     if(future_.valid())future_.wait();
   }
  private:
+  bool model_application_=false;
+  rclcpp::Subscription<ros2_control_blue_reach_5::msg::ActiveModel>::SharedPtr active_model_subscription_;
   using Clock=std::chrono::steady_clock;
   void publish(const Diagnostic & diagnostic) {
     publisher_->publish(diagnostic);
@@ -120,16 +135,11 @@ class VehicleIdentificationNode : public rclcpp::Node {
       summary.data=diagnostic.applied?"Using validated model; checking replacement":
         "Validated model; checking replacement";
     summary.data += "; rows=" + std::to_string(diagnostic.window_samples) +
-      "/" + std::to_string(get_parameter("horizon").as_int()) +
+      "/" + std::to_string(effective_horizon_) +
       "; model=" + (diagnostic.retained_valid?"valid":"not validated");
-    if(hardware_)
-      summary.data += "; hardware observation only";
-    else if(diagnostic.applied)
-      summary.data += "; EKF: identified model applied";
-    else if(diagnostic.retained_valid)
-      summary.data += "; EKF: new model pending acknowledgement";
-    else
-      summary.data += "; EKF: awaiting validated model";
+    summary.data += model_application_ ?
+      "; EKF uses calibrated startup model; calibration disabled" :
+      "; observation only; selected estimator unchanged";
     if(!diagnostic.detail.empty())summary.data += "; " + diagnostic.detail;
     summary_publisher_->publish(summary);
   }
@@ -203,6 +213,12 @@ class VehicleIdentificationNode : public rclcpp::Node {
         applied_epoch_=v.at("estimator_model_epoch");
         applied_time_=v.at("estimator_model_accepted_time");
       }
+      // Fit a complete task span at the delivered sensor rate. Ignore the
+      // first anchor's sentinel period when configuring this window.
+      if(!rate_configured_ && collection_seconds_>0. && m.period>.001) {
+        effective_horizon_=std::clamp<size_t>(std::lround(collection_seconds_/std::max(.1,m.period)),5,100000);
+        window_->set_horizon(effective_horizon_);rate_configured_=true;
+      }
       if(window_->push(m)) {
         source_generation_=static_cast<uint64_t>(hardware_ ? m.generation : v.at("sim_generation"));
         last_received_=Clock::now();
@@ -215,7 +231,7 @@ class VehicleIdentificationNode : public rclcpp::Node {
   void tick(){
     if(preflight_.valid()) {
       if(preflight_.wait_for(0s)!=std::future_status::ready)return;
-      try {preflight_.get();solver_ready_=true;enabled_=auto_start_;status_=enabled_?"waiting_for_valid_window":"idle";}
+      try {preflight_.get();solver_ready_=true;enabled_=auto_start_ && !model_application_;status_=enabled_?"waiting_for_valid_window":"idle";}
       catch(const std::exception & e) {status_="solver_unavailable";detail_=e.what();}
       if(solver_ready_)
         RCLCPP_INFO(get_logger(),"MOSEK ready; background observation %s; controller and hardware model application disabled",enabled_?"enabled":"disabled by configuration");
@@ -264,6 +280,9 @@ class VehicleIdentificationNode : public rclcpp::Node {
   uint64_t source_generation_=0;
   double applied_retained_=0.,applied_epoch_=-1.,applied_time_=-1.;
   double lower_,upper_,budget_,gap_,period_,inflight_start_=0,inflight_end_=0;
+  double collection_seconds_=100.;
+  size_t effective_horizon_=1000;
+  bool rate_configured_=false;
   std::size_t inflight_epoch_=0;
   std::unique_ptr<vi::LiveWindow> window_;
   std::unique_ptr<vi::Identifier> identifier_;

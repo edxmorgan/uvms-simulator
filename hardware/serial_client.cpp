@@ -55,7 +55,7 @@ void SerialClient::connect(const std::string & device, const int polling_timeout
     throw std::invalid_argument("Attempted to open file using an unassigned file path.");
   }
 
-  handle_ = open(device.c_str(), O_RDWR | O_NOCTTY | O_CLOEXEC);
+  handle_ = open(device.c_str(), O_RDWR | O_NOCTTY | O_CLOEXEC | O_NONBLOCK);
 
   if (handle_ == -1) {
     throw std::runtime_error(
@@ -109,6 +109,11 @@ void SerialClient::connect(const std::string & device, const int polling_timeout
     write_failed_.store(false, std::memory_order_relaxed);
     running_.store(true);
 
+    last_rx_ns_.store(0);
+    last_write_ns_.store(0);
+    max_write_ns_.store(0);
+    max_tx_lock_wait_ns_.store(0);
+
     // Start reading data from the serial port
     rx_worker_ = std::thread(&SerialClient::poll, this);
 
@@ -142,17 +147,33 @@ bool SerialClient::send(const Packet & packet) const
   std::vector<unsigned char> encoded_data = packet.encode();
   // Polling, command, and heartbeat threads share this port. Complete each
   // packet under one lock so partial writes cannot interleave packet bytes.
+  const auto waiting_since_ns = SerialTrace::now_ns();
   const std::lock_guard<std::mutex> lock(tx_mutex_);
+  const auto started_ns = SerialTrace::now_ns();
+  const auto wait_ns = started_ns - waiting_since_ns;
+  if (wait_ns > max_tx_lock_wait_ns_.load()) max_tx_lock_wait_ns_.store(wait_ns);
   if (!active() || handle_ < 0) {
     write_failed_.store(true, std::memory_order_relaxed);
     write_errors_.fetch_add(1, std::memory_order_relaxed);
     return false;
   }
   std::size_t sent = 0;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(20);
   while (sent < encoded_data.size()) {
     const auto count = write(handle_, encoded_data.data() + sent, encoded_data.size() - sent);
-    if (count < 0 && errno == EINTR) continue;
+    if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+      const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(
+        deadline - std::chrono::steady_clock::now()).count();
+      if (remaining > 0) {
+        pollfd descriptor{handle_, POLLOUT, 0};
+        const int ready = ::poll(&descriptor, 1, static_cast<int>(remaining));
+        if (ready > 0 && (descriptor.revents & POLLOUT)) continue;
+        if (ready < 0 && errno == EINTR) continue;
+      }
+    }
     if (count <= 0) {
+      const auto elapsed_ns = SerialTrace::now_ns() - started_ns;
+      if (elapsed_ns > max_write_ns_.load()) max_write_ns_.store(elapsed_ns);
       write_failed_.store(true, std::memory_order_relaxed);
       write_errors_.fetch_add(1, std::memory_order_relaxed);
       RCLCPP_WARN(rclcpp::get_logger("SerialClient"),
@@ -162,6 +183,10 @@ bool SerialClient::send(const Packet & packet) const
     sent += static_cast<std::size_t>(count);
   }
 
+  const auto completed_ns = SerialTrace::now_ns();
+  last_write_ns_.store(completed_ns);
+  const auto duration_ns = completed_ns - started_ns;
+  if (duration_ns > max_write_ns_.load()) max_write_ns_.store(duration_ns);
   if (packet.getPacketId() == PacketId::PacketID_REQUEST_PACKET) {
     for (const auto field : packet.getData())
       trace_.record(static_cast<unsigned>(packet.getDeviceId()),
@@ -179,6 +204,16 @@ void SerialClient::registerCallback(
 
 bool SerialClient::active() const { return running_.load(); }
 
+bool SerialClient::ready_for_periodic_batch() const
+{
+  const std::lock_guard<std::mutex> lock(tx_mutex_);
+  int pending = 0;
+  // At 115200 baud this is about one 5 ms controller period of queued bytes.
+  if (handle_ >= 0 && ioctl(handle_, TIOCOUTQ, &pending) == 0) return pending <= 57;
+  write_failed_.store(true);
+  return false;
+}
+
 std::string SerialClient::diagnostics() const
 {
   const std::lock_guard<std::mutex> lock(tx_mutex_);
@@ -192,6 +227,10 @@ std::string SerialClient::diagnostics() const
       << " rejected_frames_or_callbacks=" << rejected_frames_.load()
       << " read_errors=" << read_errors_.load() << " write_errors=" << write_errors_.load()
       << " kernel_rx_pending=" << input << " kernel_tx_pending=" << output
+      << " last_rx_steady_ns=" << last_rx_ns_.load()
+      << " last_write_steady_ns=" << last_write_ns_.load()
+      << " max_tx_lock_wait_us=" << max_tx_lock_wait_ns_.load()/1000.
+      << " max_packet_write_us=" << max_write_ns_.load()/1000.
       << trace_.report();
   return out.str();
 }
@@ -224,7 +263,7 @@ void SerialClient::poll()
     const int size = read(handle_, &data, 1);
 
     if (size < 0) {
-      if (errno == EINTR) continue;
+      if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
       read_failed_.store(true, std::memory_order_relaxed);
       running_.store(false);
       read_errors_.fetch_add(1, std::memory_order_relaxed);
@@ -233,6 +272,7 @@ void SerialClient::poll()
         "Serial receive failed; connection stopped.");
       break;
     } else if (size > 0) {
+      last_rx_ns_.store(SerialTrace::now_ns());
       received_bytes_.fetch_add(size, std::memory_order_relaxed);
       // Reach packets contain at most 254 decoded bytes. This encoder can
       // add three framing bytes for a complete 254-byte nonzero block.

@@ -70,8 +70,13 @@ Append these to the launch command as needed:
 - ``launch_rviz:=false``: disable RViz only.
 - ``launch_voxelviz:=true``: show environment voxels.
 - ``launch_collision_contact:=true``: enable collision/clearance visualization.
-- ``cleanup_stale_nodes:=false``: disable pre-launch process cleanup when
-  deliberately running separate simulations.
+
+Launch manages only its own child processes. SimLab executables bind their
+lifetime to launch before loading ROS and geometry libraries. Each ROS domain
+has one interactive frontend, which owns the shared target frames and clouds;
+use a different domain for an independent simulation.
+This launch reserves ``launch-prefix`` and ``launch-prefix-filter`` for its
+process lifetime bootstrap; custom global debugger prefixes are not applied.
 
 Camera options are in :doc:`sensors_and_perception`. To list all launch arguments::
 

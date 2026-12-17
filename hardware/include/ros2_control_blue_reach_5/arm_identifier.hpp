@@ -55,6 +55,7 @@ class Identifier {
 public:
   explicit Identifier(Config config = {});
   ~Identifier();
+  void preflight();
   Eigen::VectorXd fit(const Data &);
   void observe(const std::vector<Row> &);
   void reset();
@@ -74,6 +75,6 @@ private:
   double pending_end_ = -1, monitor_end_ = -1, next_fit_ = 0;
   int contradictions_ = 0;
   std::pair<int, double> information(const Data &) const;
-  double error(const Data &, const Eigen::VectorXd &) const;
+  double error(const Data &, const Eigen::VectorXd &, bool require_all = true) const;
 };
 } // namespace uvms::arm_identification

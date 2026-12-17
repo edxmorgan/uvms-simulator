@@ -156,6 +156,16 @@ Identifier::Identifier(Config c) : solver_(new Solver(c.gripper)), config_(c) {
   configure(Sample{});
 }
 Identifier::~Identifier() = default;
+void Identifier::preflight() {
+  const int n=config_.gripper?3:48;
+  Eigen::VectorXd p=Eigen::VectorXd::Zero(n);
+  if(config_.gripper) p<<300.,400.,1.;
+  else for(int j=0;j<4;++j) {
+    p[12*j]=1.;p[12*j+4]=p[12*j+5]=p[12*j+6]=.1;
+    p[12*j+10]=p[12*j+11]=.1;
+  }
+  solver_->solve(Eigen::MatrixXd::Identity(n,n),p,5.);
+}
 void Identifier::reset() {
   training_.clear();
   validation_.clear();
@@ -254,7 +264,7 @@ Eigen::VectorXd Identifier::fit(const Data &d) {
     throw std::runtime_error("Arm Huber fit did not converge");
   return p;
 }
-double Identifier::error(const Data &d, const Eigen::VectorXd &p) const {
+double Identifier::error(const Data &d, const Eigen::VectorXd &p, bool require_all) const {
   Eigen::VectorXd residual = d.design * p - d.torque;
   double sums[5] = {}, counts[5] = {};
   for (size_t i = 0; i < d.rows.size(); ++i) {
@@ -262,10 +272,12 @@ double Identifier::error(const Data &d, const Eigen::VectorXd &p) const {
     sums[j] += residual[i] * residual[i];
     counts[j]++;
   }
-  double worst = 0;
+  double worst = -1;
   for (int j = config_.gripper ? 4 : 0; j < (config_.gripper ? 5 : 4); ++j) {
-    if (counts[j] < 10)
-      return -1;
+    if (counts[j] < 10) {
+      if (require_all) return -1;
+      continue;
+    }
     worst = std::max(worst,
                      std::sqrt(sums[j] / counts[j]) / config_.residual_scale);
   }
@@ -298,7 +310,7 @@ void Identifier::observe(const std::vector<Row> &rows) {
            v.back().end - v.front().end >= config_.validation_seconds;
   };
   if (result_.valid && ready(monitoring_)) {
-    double e = error(stack(monitoring_), result_.retained);
+    double e = error(stack(monitoring_), result_.retained, false);
     result_.retained_error = e;
     if (e >= 0)
       contradictions_ = e > 3 ? contradictions_ + 1 : 0;
@@ -318,6 +330,7 @@ void Identifier::observe(const std::vector<Row> &rows) {
     if (e >= 0 && information(d).first == basis_.cols()) {
       if (e <= 1) {
         result_.retained = result_.candidate;
+        result_.retained_error = e;
         result_.valid = true;
         result_.accepted_time = now;
         result_.status = "validated";
@@ -343,7 +356,9 @@ void Identifier::observe(const std::vector<Row> &rows) {
   }
   if (pending_end_ >= 0)
     return;
-  if (result_.rows < config_.horizon) {
+  // The horizon bounds retained history; it is not an excitation criterion.
+  // Fit only after the unchanged rank/information tests below pass.
+  if (result_.rows < 60) {
     result_.status = "collecting";
     return;
   }

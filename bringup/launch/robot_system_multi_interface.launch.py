@@ -17,22 +17,19 @@ import json
 import glob
 import os
 import math
-import re
-import signal
 import shlex
 import shutil
-import subprocess
 import tempfile
-import time
 import yaml
 import xml.etree.ElementTree as ET
 
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, RegisterEventHandler, ExecuteProcess, OpaqueFunction, GroupAction, SetEnvironmentVariable
+from launch.actions import DeclareLaunchArgument, RegisterEventHandler, ExecuteProcess, OpaqueFunction, GroupAction, SetEnvironmentVariable, EmitEvent, SetLaunchConfiguration
+from launch.events import Shutdown
 from launch.conditions import IfCondition
 from launch.event_handlers import OnProcessExit, OnProcessStart
 from launch.substitutions import Command, FindExecutable, LaunchConfiguration, PathJoinSubstitution, TextSubstitution
-from launch_ros.actions import Node
+from launch_ros.actions import Node as ROSNode
 from launch_ros.parameter_descriptions import ParameterValue
 from launch_ros.substitutions import FindPackageShare
 
@@ -40,12 +37,29 @@ import launch.logging
 from bringup.utils.rviz_utils import rviz_file_configure
 from bringup.camera_destination import CameraDestination
 from bringup.simulation_lifecycle import simulated_components, startup_paused
+
+
+class Node(ROSNode):
+    """Keep the executable's log identity when launch applies its exec prefix."""
+
+    def __init__(self, *, executable, **kwargs):
+        super().__init__(executable=executable, exec_name=executable, **kwargs)
 from bringup.environment_scene import resolve_environment_scene
 from bringup.utils.controller_config import modify_controller_config, controller_spawner_nodes
 from ament_index_python.packages import PackageNotFoundError, get_package_prefix, get_package_share_directory
 
 # Create a logger for the launch file
 logger = launch.logging.get_logger('robot_system_multi_interface_launch')
+_launch_resource_lease = None
+
+
+def _controller_startup_step(next_actions):
+    def on_exit(event, context):
+        if event.returncode != 0:
+            return [EmitEvent(event=Shutdown(
+                reason=f'Controller startup failed (exit code {event.returncode})'))]
+        return next_actions
+    return on_exit
 
 
 def _plotjuggler_command(buffer_size: str) -> list[str]:
@@ -106,85 +120,6 @@ def _parse_bool_arg(name: str, value: str) -> bool:
     raise RuntimeError(f"{name} must be one of: true, false.")
 
 
-def _ancestor_pids(pid: int) -> set[int]:
-    protected = set()
-    current = int(pid)
-    while current > 1 and current not in protected:
-        protected.add(current)
-        try:
-            output = subprocess.check_output(
-                ["ps", "-o", "ppid=", "-p", str(current)],
-                text=True,
-                stderr=subprocess.DEVNULL,
-            ).strip()
-            current = int(output) if output else 0
-        except Exception:
-            break
-    return protected
-
-
-def _process_rows() -> list[tuple[int, str]]:
-    try:
-        output = subprocess.check_output(
-            ["ps", "-eo", "pid=,args="],
-            text=True,
-            stderr=subprocess.DEVNULL,
-        )
-    except Exception:
-        return []
-
-    rows = []
-    for line in output.splitlines():
-        parts = line.strip().split(None, 1)
-        if len(parts) != 2:
-            continue
-        try:
-            rows.append((int(parts[0]), parts[1]))
-        except ValueError:
-            continue
-    return rows
-
-
-def _cleanup_stale_processes(patterns: list[str]) -> None:
-    protected = _ancestor_pids(os.getpid())
-    compiled = [re.compile(pattern) for pattern in patterns]
-
-    stale_pids = set()
-    for pid, command in _process_rows():
-        if pid in protected:
-            continue
-        if any(pattern.search(command) for pattern in compiled):
-            stale_pids.add(pid)
-
-    if not stale_pids:
-        logger.info("[launch cleanup] no stale UVMS simulator processes found")
-        return
-
-    logger.info(
-        f"[launch cleanup] terminating {len(stale_pids)} stale UVMS simulator processes"
-    )
-    for pid in sorted(stale_pids):
-        try:
-            os.kill(pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-        except PermissionError:
-            logger.warning(f"[launch cleanup] no permission to terminate pid {pid}")
-
-    time.sleep(1.0)
-    for pid in sorted(stale_pids):
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            continue
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        except PermissionError:
-            logger.warning(f"[launch cleanup] no permission to kill pid {pid}")
-
-
 def _simulated_camera_pipeline() -> str:
     return (
         "videotestsrc is-live=true pattern=black "
@@ -241,6 +176,16 @@ def generate_launch_description():
     declared_arguments.append(DeclareLaunchArgument(
         "hardware_vehicle_sensor_config", default_value="",
         description="Hardware vehicle ROS YAML: measured surface_pressure_pa and depth/attitude variances."))
+    declared_arguments.append(DeclareLaunchArgument(
+        "state_estimator", default_value="kinematic_kalman",
+        choices=["kinematic_kalman", "disturbance_ekf"],
+        description="State estimator for all vehicle and arm hardware and simulation components; disturbance EKF is opt-in."))
+    declared_arguments.append(DeclareLaunchArgument(
+        "calibration_hardware_qualified", default_value="false", choices=["true", "false"],
+        description="Enable operator-prepared hardware excitation: calibrated actuators, fixed-base arm or submerged vehicle with DVL."))
+    declared_arguments.append(DeclareLaunchArgument(
+        "calibration_reports", default_value="[]",
+        description="Optional JSON list of legacy calibration reports to import; active models are saved and applied through the calibration menu."))
     declared_arguments.append(DeclareLaunchArgument(
         "sim_vehicle_sensor_config", default_value="",
         description="Optional ROS parameter YAML for simulated vehicle sensor noise; empty uses the example noise profile."))
@@ -354,7 +299,7 @@ def generate_launch_description():
     declared_arguments.append(
         DeclareLaunchArgument(
             "sim_camera_rate",
-            default_value="5.0",
+            default_value="10.0",
             description="Rendered simulated camera frame rate in Hz.",
         )
     )
@@ -470,9 +415,9 @@ def generate_launch_description():
     )
     declared_arguments.append(
         DeclareLaunchArgument(
-            "cleanup_stale_nodes",
-            default_value="true",
-            description="Kill stale UVMS simulator processes from previous launches before starting.",
+            "recording_directory",
+            default_value=os.path.expanduser("~/ros_ws/recordings"),
+            description="Root folder for recording sessions and companion media.",
         )
     )
     declared_arguments.append(
@@ -544,15 +489,36 @@ def generate_launch_description():
     # Configure children before numpy/scipy load; retain explicit user settings.
     math_environment = [SetEnvironmentVariable(name, os.environ.get(name, '1'))
                         for name in ('OPENBLAS_NUM_THREADS', 'MKL_NUM_THREADS', 'BLIS_NUM_THREADS')]
-    return LaunchDescription(declared_arguments + math_environment + [OpaqueFunction(function=launch_setup)])
+    return LaunchDescription(declared_arguments + math_environment + [
+        SetEnvironmentVariable('SIMLAB_LAUNCH_PID', str(os.getpid())),
+        # This is launch-wide: actions started later by event handlers must have
+        # exactly the same lifetime binding as the initial process actions.
+        SetLaunchConfiguration('launch-prefix',
+            '/usr/bin/python3 -m simlab.process_lifecycle --exec'),
+        SetLaunchConfiguration('launch-prefix-filter', ''),
+        OpaqueFunction(function=launch_setup)])
 
 def launch_setup(context, *args, **kwargs):
-
+    if 'vehicle_state_estimator' in getattr(context, 'launch_configurations', {}):
+        raise RuntimeError(
+            'vehicle_state_estimator was removed; use the single global state_estimator option instead')
+    # Admission precedes description publication, controller-manager startup,
+    # serial discovery, and all other launch side effects. Keep ownership until
+    # this launch process exits, including its child shutdown interval.
+    global _launch_resource_lease
+    from simlab.process_lifecycle import acquire_launch_lease
+    _launch_resource_lease = acquire_launch_lease(context.environment.get('ROS_DOMAIN_ID', '0'))
     # Resolve LaunchConfigurations
     prefix = LaunchConfiguration("prefix").perform(context)
     robot_name = LaunchConfiguration("robot_name").perform(context)
     use_manipulator_hardware = LaunchConfiguration("use_manipulator_hardware").perform(context)
     use_vehicle_hardware = LaunchConfiguration("use_vehicle_hardware").perform(context)
+    state_estimator = LaunchConfiguration("state_estimator").perform(context)
+    if state_estimator == 'disturbance_ekf' and _parse_bool_arg(
+            'use_manipulator_hardware', use_manipulator_hardware):
+        raise RuntimeError(
+            'state_estimator:=disturbance_ekf is unsupported with physical manipulator hardware; '
+            'use state_estimator:=kinematic_kalman or simulated manipulator hardware')
     use_dvl = LaunchConfiguration("use_dvl").perform(context)
     dvl_host = LaunchConfiguration("dvl_host").perform(context)
     dvl_port = LaunchConfiguration("dvl_port").perform(context)
@@ -593,7 +559,7 @@ def launch_setup(context, *args, **kwargs):
     same_initial_conditions = LaunchConfiguration("same_initial_conditions").perform(context)
     record_data = LaunchConfiguration("record_data").perform(context)
     record_data_bool = IfCondition(record_data).evaluate(context)
-    cleanup_stale_nodes = LaunchConfiguration("cleanup_stale_nodes").perform(context)
+    recording_directory = os.path.abspath(os.path.expanduser(LaunchConfiguration("recording_directory").perform(context)))
     mode_enabled = LaunchConfiguration("mode_enabled").perform(context)
     use_mocap = LaunchConfiguration("use_mocap").perform(context)
     launch_plotjuggler = LaunchConfiguration("launch_plotjuggler").perform(context)
@@ -680,6 +646,9 @@ def launch_setup(context, *args, **kwargs):
             "use_dvl:=",
             use_dvl,
             " ",
+            "state_estimator:=",
+            state_estimator,
+            " ",
             "sim_startup_pause:=", str(startup_pause).lower(), " ",
             "manual_control:=",
             str(task in {'manual', 'direct_thrusters'}).lower(),
@@ -695,6 +664,16 @@ def launch_setup(context, *args, **kwargs):
         ]
     ).perform(context)
 
+    from bringup.model_store import launch_models
+    baseline_model_path = os.path.join(get_package_share_directory("simlab"), "dynamics_profiles", "dory_alpha.json")
+    with open(baseline_model_path) as model_stream:
+        baseline_model = json.load(model_stream)
+    requested_state_estimator = state_estimator
+    robot_description_content, state_estimator, initial_active_models = launch_models(
+        robot_description_content, requested_state_estimator,
+        LaunchConfiguration("calibration_reports").perform(context), baseline_model)
+    if state_estimator != requested_state_estimator:
+        logger.warning("EKF requested without a complete validated active model; starting kinematic Kalman. Calibrate and Apply validated models from the menu before enabling EKF.")
     robot_description_parameter = ParameterValue(robot_description_content, value_type=str)
     robot_description = {"robot_description": robot_description_parameter}
     robot_controllers_read = PathJoinSubstitution(
@@ -730,6 +709,17 @@ def launch_setup(context, *args, **kwargs):
         controller_config = yaml.safe_load(stream)
     controller_config['estimated_joint_state_broadcaster']['ros__parameters']['joints'] = estimated_joints
     controller_config['auxiliary_joint_state_broadcaster']['ros__parameters']['joints'] = auxiliary_joints
+    # These immutable node arguments belong in startup configuration. Passing
+    # --controller-ros-args makes the spawner set a manager parameter remotely
+    # while holding its shared lock; a lost response can stall every controller.
+    broadcaster_remaps = {
+        'joint_state_broadcaster': '/joint_state_broadcaster/dynamic_joint_states:=/dynamic_joint_states',
+        'estimated_joint_state_broadcaster': '/estimated_joint_state_broadcaster/joint_states:=/joint_states',
+        'auxiliary_joint_state_broadcaster': '/auxiliary_joint_state_broadcaster/joint_states:=/joint_states',
+    }
+    for controller, remap in broadcaster_remaps.items():
+        controller_config['controller_manager']['ros__parameters'][controller]['node_options_args'] = [
+            '--remap', remap]
     with open(robot_controllers_modified_file, 'w') as stream:
         yaml.safe_dump(controller_config, stream)
     has_real_robot = "robot_real_" in robot_prefixes
@@ -1002,20 +992,17 @@ def launch_setup(context, *args, **kwargs):
     joint_state_broadcaster_spawner = Node(
         package="controller_manager",
         executable="spawner",
-        arguments=["joint_state_broadcaster", "--controller-manager", "/controller_manager",
-                   "--controller-ros-args=--remap /joint_state_broadcaster/dynamic_joint_states:=/dynamic_joint_states"],
+        arguments=["joint_state_broadcaster", "--controller-manager", "/controller_manager"],
     )
 
     estimated_joint_state_spawner = Node(
         package="controller_manager", executable="spawner",
-        arguments=["estimated_joint_state_broadcaster", "--controller-manager", "/controller_manager",
-                   "--controller-ros-args=--remap /estimated_joint_state_broadcaster/joint_states:=/joint_states"],
+        arguments=["estimated_joint_state_broadcaster", "--controller-manager", "/controller_manager"],
     )
 
     auxiliary_joint_state_spawner = Node(
         package="controller_manager", executable="spawner",
-        arguments=["auxiliary_joint_state_broadcaster", "--controller-manager", "/controller_manager",
-                   "--controller-ros-args=--remap /auxiliary_joint_state_broadcaster/joint_states:=/joint_states"],
+        arguments=["auxiliary_joint_state_broadcaster", "--controller-manager", "/controller_manager"],
     )
 
     # Spawner Nodes
@@ -1035,6 +1022,7 @@ def launch_setup(context, *args, **kwargs):
     # Define other nodes if needed
     run_plotjuggler = ExecuteProcess(
         cmd=_plotjuggler_command(plotjuggler_buffer_size),
+        additional_env={'PJ_DISABLE_TELEMETRY': '1'},
         output='screen',
         condition=IfCondition(TextSubstitution(text=launch_plotjuggler_text)),
     )
@@ -1046,6 +1034,11 @@ def launch_setup(context, *args, **kwargs):
         'no_robot': len(robot_prefixes),
         'no_efforts': 11,
         "use_vehicle_hardware": use_vehicle_hardware_bool,
+        "state_estimator": state_estimator,
+        "initial_active_models": ParameterValue(json.dumps(initial_active_models), value_type=str),
+        "requested_state_estimator": requested_state_estimator,
+        "arm_joint_locks": _parse_bool_arg("arm_joint_locks", LaunchConfiguration("arm_joint_locks").perform(context)),
+        "calibration_hardware_qualified": _parse_bool_arg("calibration_hardware_qualified", LaunchConfiguration("calibration_hardware_qualified").perform(context)),
         "camera_source": resolved_camera_source,
         "interactive_fcl_update_rate": float(interactive_fcl_update_rate),
         "world_frame": world_frame,
@@ -1079,20 +1072,18 @@ def launch_setup(context, *args, **kwargs):
     }
 
     exec_name, start_ctrls = task_map[task]
+    coordinated_recording = task == 'interactive' and IfCondition(mode_enabled).evaluate(context)
     mode = Node(
         package='simlab',
         executable=exec_name,
         name=exec_name,
-        parameters=[mode_params],
+        parameters=[mode_params, {"autostart_recording": record_data_bool and coordinated_recording,
+                                  "recording_directory": recording_directory}],
         condition=IfCondition(mode_enabled),
     )
 
-    switch_cmd = [
-        "ros2", "control", "switch_controllers",
-        "-c", "/controller_manager",
-        "--strict",
-        "--activate", *start_ctrls,
-    ]
+    switch_cmd = ['python3', '-m', 'bringup.activate_controllers',
+                  '--controller-manager', '/controller_manager', *start_ctrls]
 
     switch_proc = ExecuteProcess(
         cmd=switch_cmd,
@@ -1105,8 +1096,8 @@ def launch_setup(context, *args, **kwargs):
         name="bag_recorder_node",
         parameters=[
             mode_params,
-            {"autostart_recording": record_data_bool},
-            {"bag_base_dir": "~/ros_ws/recordings/mcap"},
+            {"autostart_recording": record_data_bool and not coordinated_recording},
+            {"bag_base_dir": recording_directory},
         ],
     )
 
@@ -1260,6 +1251,9 @@ def launch_setup(context, *args, **kwargs):
 
     # 1) Collect all spawners in the exact order you want them to complete
     all_spawners = [
+        joint_state_broadcaster_spawner,
+        *([estimated_joint_state_spawner] if estimated_joints else []),
+        *([auxiliary_joint_state_spawner] if auxiliary_joints else []),
         *fts_spawner_nodes,
         *thruster_pwm_spawner_nodes,
         *vehicle_effort_spawner_nodes,
@@ -1274,26 +1268,32 @@ def launch_setup(context, *args, **kwargs):
     for prev, nxt in zip(all_spawners[:-1], all_spawners[1:]):
         chain_handlers.append(
             RegisterEventHandler(
-                OnProcessExit(target_action=prev, on_exit=[nxt])
+                OnProcessExit(target_action=prev, on_exit=_controller_startup_step([nxt]))
             )
         )
 
     # 3) When the final spawner exits, run the switch
     switch_after_all = RegisterEventHandler(
-        OnProcessExit(target_action=all_spawners[-1], on_exit=[switch_proc])
+        OnProcessExit(target_action=all_spawners[-1], on_exit=_controller_startup_step([switch_proc]))
     )
 
     # 4) After the switch
     # 4a) start RViz if requested
+    def after_controller_activation(event, context):
+        if event.returncode != 0:
+            return [EmitEvent(event=Shutdown(reason='Startup controller activation failed'))]
+        return [rviz_node, overlay_text_node]
+
     rviz_after_switch = RegisterEventHandler(
-        OnProcessExit(target_action=switch_proc, on_exit=[rviz_node, overlay_text_node])
-    )
+        OnProcessExit(target_action=switch_proc, on_exit=after_controller_activation))
     simulator_actions = [
+        # The control frontend is required for this application's ownership.
+        # A failed startup must not leave the rest of a second stack running.
+        RegisterEventHandler(OnProcessExit(
+            target_action=mode,
+            on_exit=[EmitEvent(event=Shutdown(reason='Control frontend exited'))])),
         *mocap_frame_nodes,
         reset_coordinator_proc,
-        joint_state_broadcaster_spawner,
-        *([estimated_joint_state_spawner] if estimated_joints else []),
-        *([auxiliary_joint_state_spawner] if auxiliary_joints else []),
         robot_description_pub_node,
         control_node,
         mode,
@@ -1364,7 +1364,7 @@ def launch_setup(context, *args, **kwargs):
                     package="ros2_control_blue_reach_5", executable="vehicle_identification_node",
                     name=prefix+"vehicle_identification", output="screen",
                     parameters=[identifier_config, {"joint": prefix+"IOs",
-                        "hardware_measurements": use_vehicle_hardware_bool}]))
+                        "hardware_measurements": use_vehicle_hardware_bool, "state_estimator": state_estimator}]))
 
 
     arm_identifier_config = LaunchConfiguration("arm_identifier_config").perform(context).strip()
@@ -1383,7 +1383,8 @@ def launch_setup(context, *args, **kwargs):
                 simulator_actions.append(Node(package="ros2_control_blue_reach_5",
                     executable="arm_identification_node", name=prefix+"arm_identification",
                     output="screen", parameters=[arm_identifier_config, {"joint": prefix+"_arm_IOs",
-                        "hardware_measurements": use_manipulator_hardware_bool and prefix == "robot_real_"}]))
+                        "hardware_measurements": use_manipulator_hardware_bool and prefix == "robot_real_",
+                        "state_estimator": state_estimator}]))
 
     # if is_hardware_uvms:
     #     simulator_actions.append(clp_after_switch)
@@ -1400,38 +1401,4 @@ def launch_setup(context, *args, **kwargs):
     simulator_agents = GroupAction(
         actions=simulator_actions,)
 
-    # Launch nodes
-    cleanup_stale_nodes_bool = _parse_bool_arg("cleanup_stale_nodes", cleanup_stale_nodes)
-    if cleanup_stale_nodes_bool:
-        stale_process_patterns = [
-            "[p]ython3 -m bringup.camera_destination",
-            "[p]ython3 -m bringup.sim_reset_coordinator",
-            "[/]ros2_control_blue_reach_5[/]robot_description_publisher.py",
-            "[/]robot_state_publisher[/]robot_state_publisher",
-            "[/]simlab[/]interactive_controller",
-            "[/]simlab[/]effort_visualization",
-            "[/]simlab[/]disturbance_injection_node",
-            "[/]simlab[/]bag_recorder_node",
-            "[/]simlab[/]planner_action_server_node",
-            "[/]simlab[/]collision_contact_node",
-            "[/]simlab[/]voxelviz_node",
-            "[/]simlab[/]dynamic_obstacle_sim_node",
-            "[/]ros2_control_blue_reach_5[/]sim_camera_renderer_node",
-            "[/]ros2_control_blue_reach_5[/]gstreamer_camera_node",
-            "[/]string_to_overlay_text",
-            "[/]rviz2[/]rviz2",
-            "[/]snap/bin/plotjuggler",
-            "[/]controller_manager[/]ros2_control_node",
-            "[/]tf2_ros[/]tf2_echo",
-            "[/]bin[/]ros2 run tf2_ros tf2_echo",
-        ]
-        _cleanup_stale_processes(stale_process_patterns)
-        nodes = [
-            simulator_agents
-        ]
-    else:
-        nodes = [
-            simulator_agents
-        ]
-    
-    return nodes
+    return [simulator_agents]

@@ -8,10 +8,11 @@
   ros__parameters:
     hardware_measurements: true
     confirm_hardware_thrust_calibration_zero_current_uncoupled: false
-    auto_start: true
+    auto_start: false
     weight_bounds: [105.0, 150.0]
-    # Number of fresh sensor snapshots, NOT control-loop ticks. At 5 Hz: ~60 s.
-    horizon: 300
+    # Number of fresh sensor snapshots, NOT control-loop ticks. At 10 Hz: ~100 s; slower delivery needs a longer calibration task.
+    horizon: 1000
+    collection_seconds: 100.0  # preserve task coverage at delivered sensor rate
     integration_seconds: 4.0
     fit_period: 1.0
     budget_seconds: 0.5

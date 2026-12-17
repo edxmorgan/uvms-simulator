@@ -1,13 +1,98 @@
 // Native estimator tests: no simulator process or actuator commands.
 #include <gtest/gtest.h>
+#include "ros2_control_blue_reach_5/kinematic_vehicle_filter.hpp"
+#include "ros2_control_blue_reach_5/nominal_arm_parameters.hpp"
 #include "ros2_control_blue_reach_5/sim_reach_system_multi_interface.hpp"
 
 namespace ros2_control_blue_reach_5 {
+TEST(DisturbanceMetadata, PreservesPosteriorEpochFullDensityAndReset) {
+  DisturbanceStateMetadata<4> metadata;
+  casadi::DM Q=casadi::DM::eye(12)*.01;
+  Q(8,9)=Q(9,8)=.002;
+  metadata.update(1795653743123456789LL,Q,8);
+  EXPECT_DOUBLE_EQ(metadata.seconds,1795653743.);
+  EXPECT_DOUBLE_EQ(metadata.nanoseconds,123456789.);
+  EXPECT_DOUBLE_EQ(metadata.process_covariance[1],.002);
+  std::vector<hardware_interface::StateInterface> interfaces;
+  metadata.export_interfaces("arm",interfaces);
+  EXPECT_EQ(interfaces.size(),20u);
+  const auto generation=metadata.generation;
+  metadata.reset();
+  EXPECT_GT(metadata.generation,generation);
+  EXPECT_DOUBLE_EQ(metadata.seconds,-1.);
+  EXPECT_TRUE(std::isnan(metadata.process_covariance[0]));
+}
+
 struct ArmEstimatorTestAccess {
+  static void calibrated_reset() {
+    SimReachSystemMultiInterfaceHardware h;
+    h.disturbance_estimator_enabled_=true;
+    h.info_.joints.resize(5);h.hw_joint_struct_.resize(5);
+    auto packed=casadi::DM::vertcat(pack_manipulator_dynamics(default_manipulator_dynamics()));
+    h.calibrated_arm_model_.resize(81);
+    for(int i=0;i<81;++i)h.calibrated_arm_model_[i]=double(packed(i));
+    h.calibrated_arm_model_[0]*=1.03;
+    h.calibrated_gripper_model_={320.,380.,20.};
+    h.reset_joint_estimators();
+    EXPECT_DOUBLE_EQ(double(h.estimator_nominal_parameters_(0)),h.calibrated_arm_model_[0]);
+    EXPECT_DOUBLE_EQ(h.estimator_model_readback_[0],h.calibrated_arm_model_[0]);
+    h.reset_identified_models();h.apply_identified_models();
+    EXPECT_DOUBLE_EQ(double(h.estimator_nominal_parameters_(0)),h.calibrated_arm_model_[0]);
+    h.hw_joint_struct_[4].current_state_.position=.006;
+    h.seed_joint_estimator_from_state(4,h.hw_joint_struct_[4].current_state_);
+    EXPECT_DOUBLE_EQ(h.gripper_observer_.model[0],320.);
+    EXPECT_DOUBLE_EQ(h.gripper_observer_.x[0],.006);
+    EXPECT_EQ(h.identification_ack_[3],1.);
+  }
+  static void kinematic_default() {
+    using casadi::DM;
+    SimReachSystemMultiInterfaceHardware h;
+    ASSERT_TRUE(h.select_state_estimator());
+    EXPECT_FALSE(h.disturbance_estimator_enabled_);
+    h.info_.hardware_parameters["state_estimator"]="invalid";
+    EXPECT_FALSE(h.select_state_estimator());
+    h.info_.hardware_parameters["state_estimator"]="kinematic_kalman";
+    ASSERT_TRUE(h.select_state_estimator());
+    h.info_.joints.resize(5);
+    h.hw_joint_struct_.resize(5);
+    const std::string dir=TEST_CASADI_DIR;
+    h.utils_service.manip_Exkalman_update=casadi::external("ekf_update",dir+"/libmEKF_next.so");
+    h.utils_service.forward_kinematics=casadi::external("fkeval",dir+"/libFK.so");
+    h.utils_service.forward_kinematics_com=casadi::external("fkcomeval",dir+"/libFKcom.so");
+    h.reset_joint_estimators();
+    std::array<DM,5> expected;
+    for(unsigned i=0;i<5;++i) {
+      auto &state=h.hw_joint_struct_[i].current_state_;
+      state.position=.1*(i+1);state.velocity=.02*(i+1);
+      const DM measurement(std::vector<double>{state.position,state.velocity});
+      expected[i]=h.utils_service.manip_Exkalman_update(std::vector<DM>{
+        h.x_est_list_[i],h.P_est_list_[i],.01,measurement,h.Q_list_[i],h.R_list_[i]})[0];
+    }
+    h.estimator_completed_dt_=.01;h.sim_step_=1;
+    const auto untouched=h.arm_x_est_;
+    ASSERT_EQ(h.read(rclcpp::Time(1),rclcpp::Duration::from_seconds(.04)),hardware_interface::return_type::OK);
+    EXPECT_TRUE(h.utils_service.manip_disturbance_predict.is_null());
+    EXPECT_TRUE(h.utils_service.manip_disturbance_update.is_null());
+    EXPECT_DOUBLE_EQ(h.estimator_valid_,0.);
+    EXPECT_DOUBLE_EQ(h.disturbance_metadata_.seconds,-1.);
+    EXPECT_EQ(double(DM::norm_inf(h.arm_x_est_-untouched)),0.);
+    for(unsigned i=0;i<5;++i) {
+      const auto &state=h.hw_joint_struct_[i].current_state_;
+      EXPECT_NEAR(state.filtered_position,double(expected[i](0)),1e-14);
+      EXPECT_NEAR(state.filtered_velocity,double(expected[i](1)),1e-14);
+      EXPECT_NEAR(state.estimated_acceleration,double(expected[i](2)),1e-14);
+    }
+    auto consumed=h.x_est_list_[0];
+    ASSERT_EQ(h.read(rclcpp::Time(2),rclcpp::Duration::from_seconds(.04)),hardware_interface::return_type::OK);
+    EXPECT_EQ(double(DM::norm_inf(h.x_est_list_[0]-consumed)),0.);
+  }
   static void run() {
     using casadi::DM;
     using casadi::Slice;
     SimReachSystemMultiInterfaceHardware h;
+    h.info_.hardware_parameters["state_estimator"]="disturbance_ekf";
+    ASSERT_TRUE(h.select_state_estimator());
+    ASSERT_TRUE(h.disturbance_estimator_enabled_);
     h.is_locked_.assign(5, false);
     h.on_db_.assign(5, .05);
     h.off_db_.assign(5, .10);
@@ -392,6 +477,10 @@ TEST(ArmDisturbanceEKF, NativeModelTimingAndReset) {
   rclcpp::shutdown();
 }
 
+TEST(ArmKinematicKalman, DefaultUsesPreviousFilterForAllFiveJointsWithoutAugmentedFunctions) {
+  ros2_control_blue_reach_5::ArmEstimatorTestAccess::kinematic_default();
+}
+
 #include "ros2_control_blue_reach_5/arm_time_integration.hpp"
 #include "ros2_control_blue_reach_5/nominal_arm_parameters.hpp"
 TEST(ArmDisturbanceEKF, SchedulingGapUsesSamePlantAndPredictionIntervals) {
@@ -461,4 +550,57 @@ TEST(ArmDisturbanceEKF, SubnormalIntegrationPreservesNormalMotionAndArithmeticMo
       EXPECT_LT(double(DM::norm_inf(actual-expected)),1e-300);
     }
   }
+}
+
+#include "ros2_control_blue_reach_5/calibration_admission.hpp"
+#include "ros2_control_blue_reach_5/nominal_vehicle_parameters.hpp"
+#include <sstream>
+TEST(CalibrationAdmission, EKFCannotLoadMissingMalformedOrNonphysicalModel) {
+  std::map<std::string,std::string> parameters;
+  EXPECT_THROW(uvms::calibration::vehicle(parameters),std::invalid_argument);
+  parameters["calibration_validated"]="true";
+  parameters["calibrated_vehicle_parameters"]="1 2";
+  EXPECT_THROW(uvms::calibration::vehicle(parameters),std::invalid_argument);
+  const auto nominal=ros2_control_blue_reach_5::default_nominal_vehicle_parameters();
+  std::ostringstream text;
+  for(int i=0;i<27;++i)text<<nominal[i]<<' ';
+  parameters["calibrated_vehicle_parameters"]=text.str();
+  auto model=uvms::calibration::vehicle(parameters);
+  EXPECT_EQ(model.size(),33u);
+  for(int i=27;i<33;++i)EXPECT_EQ(model[i],0.);
+  auto invalid=text.str();invalid.replace(0,invalid.find(' '),"-1");
+  parameters["calibrated_vehicle_parameters"]=invalid;
+  EXPECT_THROW(uvms::calibration::vehicle(parameters),std::invalid_argument);
+}
+
+TEST(CalibrationAdmission, ValidatedArmBaselineSurvivesResetAndIdleIdentifier) {
+  ros2_control_blue_reach_5::ArmEstimatorTestAccess::calibrated_reset();
+}
+
+TEST(KinematicGyro, DirectRateObservationAvoidsAttitudeDifferentiationLag) {
+  using casadi::DM;
+  auto update=ros2_control_blue_reach_5::make_kinematic_vehicle_filter();
+  auto correct=ros2_control_blue_reach_5::make_kinematic_gyro_correction();
+  DM legacy=DM::zeros(18,1), state=legacy;
+  DM LP=ros2_control_blue_reach_5::kinematic_vehicle_initial_covariance(),P=LP;
+  const auto Q=ros2_control_blue_reach_5::kinematic_vehicle_process_covariance();
+  const auto R=ros2_control_blue_reach_5::kinematic_vehicle_measurement_covariance();
+  double legacy_error=0,gyro_error=0;int samples=0;
+  for(int i=0;i<800;++i) {
+    const double t=.005*i,omega=2.*std::acos(-1.)*3.3;
+    DM y=DM::zeros(7,1);y(0)=2.;y(2)=.05*std::sin(omega*t);
+    DM gyro=DM::zeros(3,1);gyro(1)=.05*omega*std::cos(omega*t);
+    auto a=update(std::vector<DM>{legacy,LP,.005,y,Q,R,DM::ones(7,1)});
+    legacy=a[0];LP=a[1];
+    a=update(std::vector<DM>{state,P,.005,y,Q,R,DM::ones(7,1)});
+    auto b=correct(std::vector<DM>{a[0],a[1],gyro,DM::eye(3)*1e-6,DM::ones(3,1)});
+    state=b[0];P=b[1];
+    if(i>200) {legacy_error+=std::pow(double(legacy(10))-double(gyro(1)),2);
+      gyro_error+=std::pow(double(state(10))-double(gyro(1)),2);++samples;}
+  }
+  EXPECT_LT(std::sqrt(gyro_error/samples),.001);
+  EXPECT_LT(gyro_error,legacy_error*.01);
+  const auto unchanged=correct(std::vector<DM>{state,P,DM::ones(3,1)*100.,DM::eye(3),DM::zeros(3,1)});
+  EXPECT_LT(double(DM::norm_inf(unchanged[0]-state)),1e-14);
+  EXPECT_LT(double(DM::norm_inf(unchanged[1]-P)),1e-14);
 }

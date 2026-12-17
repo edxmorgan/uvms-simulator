@@ -45,6 +45,7 @@ public:
    */
   Driver();
   ~Driver();
+  bool ready_for_periodic_batch() const { return client_.ready_for_periodic_batch(); }
   std::string serial_diagnostics() const { return client_.diagnostics(); }
   bool read_failed() const { return client_.read_failed(); }
   bool write_failed() const { return client_.write_failed(); }

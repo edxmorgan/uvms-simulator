@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 #include <pty.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <unistd.h>
 #include <atomic>
@@ -280,4 +281,49 @@ TEST(SerialClient, IndependentDevicesRemainReceivableAfterSelectiveOutage)
   EXPECT_NE(client.diagnostics().find("rejected_frames_or_callbacks=0"),std::string::npos);
   client.disconnect();
   close(master);close(slave);
+}
+
+TEST(SerialTrace, DistinguishesSelectiveReplyLossFromRequestAndCallbackStalls)
+{
+  SerialTrace trace;
+  const auto packet = PacketId::PacketID_POSITION;
+  constexpr std::int64_t now = 2000000000;
+  trace.record(1, packet, SerialTrace::Stage::requested, now-10000000);
+  trace.record(1, packet, SerialTrace::Stage::decoded, now-600000000);
+  trace.record(1, packet, SerialTrace::Stage::dispatched, now-600000000);
+  trace.record(2, packet, SerialTrace::Stage::requested, now-600000000);
+  trace.record(3, packet, SerialTrace::Stage::decoded, now-10000000);
+  trace.record(5, packet, SerialTrace::Stage::decoded, now-10000000);
+  trace.record(5, packet, SerialTrace::Stage::dispatched, now-10000000);
+  const auto report = trace.report(now);
+  EXPECT_NE(report.find("device=1/position observation=requests_written_without_recent_decoded_reply"), std::string::npos);
+  EXPECT_NE(report.find("device=2/position observation=no_recent_request_or_decoded_reply"), std::string::npos);
+  EXPECT_NE(report.find("device=3/position observation=decoded_without_recent_callback"), std::string::npos);
+  EXPECT_NE(report.find("device=5/position observation=callback_recent"), std::string::npos);
+  trace.record(1, packet, SerialTrace::Stage::decoded, now);
+  trace.record(1, packet, SerialTrace::Stage::dispatched, now);
+  EXPECT_NE(trace.report(now).find("device=1/position observation=callback_recent"), std::string::npos);
+}
+
+TEST(SerialClient, SaturatedPortTimesOutAndLatchesWriteFailure)
+{
+  int master=-1, slave=-1;
+  char name[256]{};
+  ASSERT_EQ(openpty(&master, &slave, name, nullptr, nullptr), 0);
+  SerialClient client;
+  client.connect(name, 100);
+  ASSERT_NE(fcntl(slave, F_SETFL, O_NONBLOCK), -1);
+  char bytes[1024]{};
+  while (::write(slave, bytes, sizeof(bytes)) > 0) {}
+  while (::write(slave, bytes, 1) > 0) {}
+  ASSERT_EQ(errno, EAGAIN);
+
+  const Packet packet(PacketId::PacketID_POSITION, DeviceId::kRotateBase, {0,0,0,0});
+  const auto start = std::chrono::steady_clock::now();
+  EXPECT_FALSE(client.send(packet));
+  EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::milliseconds(200));
+  EXPECT_TRUE(client.write_failed());
+  client.disconnect();
+  close(master);
+  close(slave);
 }

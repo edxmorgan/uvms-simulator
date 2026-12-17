@@ -1,3 +1,4 @@
+#include "ros2_control_blue_reach_5/dynamics_validation.hpp"
 #include "ros2_control_blue_reach_5/arm_actuator_model.hpp"
 // Copyright (C) 2024 Edward Morgan
 //
@@ -73,6 +74,29 @@ namespace ros2_control_blue_reach_5
     stop_background_work();
   }
 
+  bool ReachSystemMultiInterfaceHardware::select_state_estimator()
+  {
+    const auto &parameters = get_hardware_info().hardware_parameters;
+    const auto option = parameters.find("state_estimator");
+    const std::string selected = option == parameters.end() ? "kinematic_kalman" : option->second;
+    if (selected != "kinematic_kalman" && selected != "disturbance_ekf") {
+      RCLCPP_ERROR(rclcpp::get_logger("ReachSystemMultiInterfaceHardware"),
+        "state_estimator must be kinematic_kalman or disturbance_ekf");
+      return false;
+    }
+    if (selected == "disturbance_ekf") {
+      RCLCPP_ERROR(rclcpp::get_logger("ReachSystemMultiInterfaceHardware"),
+        "state_estimator=disturbance_ekf is unsupported for the physical arm: "
+        "its augmented observer is uncalibrated shadow diagnostics, not validated state feedback. "
+        "Use kinematic_kalman for physical-arm operation.");
+      return false;
+    }
+    disturbance_estimator_enabled_ = false;
+    RCLCPP_INFO(rclcpp::get_logger("ReachSystemMultiInterfaceHardware"),
+      "Arm state estimator: %s%s", selected.c_str(), disturbance_estimator_enabled_ ? " (disturbance shadow only)" : "");
+    return true;
+  }
+
   hardware_interface::CallbackReturn ReachSystemMultiInterfaceHardware::on_init(
       const hardware_interface::HardwareComponentInterfaceParams &params)
   {
@@ -89,22 +113,28 @@ namespace ros2_control_blue_reach_5
     // Print the CasADi version
     std::string casadi_version = CasadiMeta::version();
     RCLCPP_INFO(rclcpp::get_logger("ReachSystemMultiInterfaceHardware"), "CasADi version: %s", casadi_version.c_str());
-    RCLCPP_INFO(rclcpp::get_logger("ReachSystemMultiInterfaceHardware"), "Testing casadi ready for operations");
+    if (!select_state_estimator()) return hardware_interface::CallbackReturn::ERROR;
     // Use CasADi's "external" to load the compiled dynamics functions
-    utils_service.usage_cplusplus_checks("test", "libtest.so", "reach system");
     utils_service.current2torqueMap = utils_service.load_casadi_fun("current_to_torque_map", "libC2T.so");
     utils_service.torque2currentMap = utils_service.load_casadi_fun("torque_to_current_map", "libT2C.so");
     utils_service.forward_kinematics = utils_service.load_casadi_fun("fkeval", "libFK.so");
     utils_service.manip_Exkalman_update = utils_service.load_casadi_fun("ekf_update_fresh", "libmEKF_next.so");
-    arm_observer_.predict = utils_service.load_casadi_fun(
-      "arm_disturbance_ekf_predict_locked", "libmDisturbanceEKF_next.so");
-    arm_observer_.update = utils_service.load_casadi_fun(
-      "arm_disturbance_ekf_update_limited", "libmDisturbanceEKF_next.so");
+    active_arm_model_.clear();
     arm_observer_worker_.reset();
     arm_observer_.reset();
+    if(!active_arm_model_.empty()){arm_observer_.parameters=casadi::DM(active_arm_model_);std::copy(active_arm_model_.begin(),active_arm_model_.end(),arm_observer_.model.begin());}
+    arm_observer_.predict = casadi::Function();
+    arm_observer_.update = casadi::Function();
+    if (disturbance_estimator_enabled_) {
+      arm_observer_.predict = utils_service.load_casadi_fun(
+        "arm_disturbance_ekf_predict_locked", "libmDisturbanceEKF_next.so");
+      arm_observer_.update = utils_service.load_casadi_fun(
+        "arm_disturbance_ekf_update_limited", "libmDisturbanceEKF_next.so");
+      RCLCPP_WARN(rclcpp::get_logger("ReachSystemMultiInterfaceHardware"),
+        "Augmented arm EKF enabled in SHADOW mode: nominal model/noise require hardware calibration; compensation admission disabled");
+    }
+    disturbance_metadata_.reset();
     { std::lock_guard<std::mutex> lock(access_async_states_); identification_.reset(); }
-    RCLCPP_WARN(rclcpp::get_logger("ReachSystemMultiInterfaceHardware"),
-      "Augmented arm EKF enabled in SHADOW mode: nominal model/noise require hardware calibration; compensation admission disabled");
     utils_service.forward_kinematics_com = utils_service.load_casadi_fun("fkcomeval", "libFKcom.so");
     robot_prefix = get_hardware_info().hardware_parameters.at("prefix");
     const std::array<std::string,5> expected_axes{"e","d","c","b","a"};
@@ -203,11 +233,11 @@ namespace ros2_control_blue_reach_5
     for (const hardware_interface::ComponentInfo &gpio : get_hardware_info().gpios)
     {
       // Same disturbance telemetry contract as the simulated arm.
-      if (gpio.state_interfaces.size() != 170)
+      if (gpio.state_interfaces.size() != 190)
       {
         RCLCPP_FATAL(
             rclcpp::get_logger("ReachSystemMultiInterfaceHardware"),
-            "GPIO '%s'has %zu state interfaces. 170 expected.", gpio.name.c_str(),
+            "GPIO '%s'has %zu state interfaces. 190 expected.", gpio.name.c_str(),
             gpio.state_interfaces.size());
         return hardware_interface::CallbackReturn::ERROR;
       }
@@ -231,6 +261,11 @@ namespace ros2_control_blue_reach_5
     {
       driver_.start(cfg_.serial_port_);
       driver_started_ = true;
+      command_fault_ = false;
+      feedback_dropout_ = false;
+      disable_requested_.store(false);
+      disable_completed_.store(true);
+      inhibit_motion_.store(true);
     }
     catch (const std::exception &e)
     {
@@ -271,6 +306,7 @@ namespace ros2_control_blue_reach_5
     try
     {
       node_frames_interface_ = std::make_shared<rclcpp::Node>(system_name + "_topics_interface");
+      active_model_endpoint_.start(node_frames_interface_,robot_prefix,true,true,false);
       executor_ = std::make_shared<rclcpp::executors::SingleThreadedExecutor>();
       executor_->add_node(node_frames_interface_);
       spin_thread_ = std::thread([this]
@@ -282,6 +318,7 @@ namespace ros2_control_blue_reach_5
       realtime_frame_transform_publisher_ =
           std::make_shared<realtime_tools::RealtimePublisher<tf>>(frame_transform_publisher_);
 
+      const auto current_time = node_frames_interface_->now();
       auto &msg = realtime_frame_transform_publisher_->msg_;
       msg.transforms.resize(1); // will resize per publish
 
@@ -298,13 +335,10 @@ namespace ros2_control_blue_reach_5
               return;
             }
             const auto &dynamics = request->manipulator;
-            if (dynamics.payload_mass < 0.0 ||
-                dynamics.payload_inertia[0] < 0.0 ||
-                dynamics.payload_inertia[1] < 0.0 ||
-                dynamics.payload_inertia[2] < 0.0)
-            {
+            const auto error = validate_arm_metadata(dynamics);
+            if (!error.empty()) {
               response->success = false;
-              response->message = "payload values must be non-negative";
+              response->message = error;
               return;
             }
 
@@ -312,10 +346,8 @@ namespace ros2_control_blue_reach_5
             payload_Ixx = dynamics.payload_inertia[0];
             payload_Iyy = dynamics.payload_inertia[1];
             payload_Izz = dynamics.payload_inertia[2];
-            gravity_ = std::sqrt(
-                dynamics.gravity_vector[0] * dynamics.gravity_vector[0] +
-                dynamics.gravity_vector[1] * dynamics.gravity_vector[1] +
-                dynamics.gravity_vector[2] * dynamics.gravity_vector[2]);
+            gravity_ = std::hypot(
+                dynamics.gravity_vector[0], dynamics.gravity_vector[1], dynamics.gravity_vector[2]);
 
             RCLCPP_INFO(
                 rclcpp::get_logger("ReachSystemMultiInterfaceHardware"),
@@ -514,6 +546,7 @@ namespace ros2_control_blue_reach_5
     add("sim_step", &arm_observer_.sample_step);
     add("sim_generation", &arm_observer_.generation);
     add("estimator_step", &arm_observer_.step);
+    disturbance_metadata_.export_interfaces(get_hardware_info().gpios[0].name, state_interfaces);
     add("estimator_valid", &arm_observer_.valid);
     const std::array<std::string,4> axes{"e","d","c","b"};
     for(int i=0;i<4;++i) {
@@ -578,6 +611,7 @@ namespace ros2_control_blue_reach_5
     try
     {
       const auto next = plan_command_switch(joint_names_, claimed_modes_, start_interfaces, stop_interfaces);
+      ModeTransition transition;
       bool changed = false;
       for (std::size_t i = 0; i < next.size(); ++i)
       {
@@ -586,8 +620,8 @@ namespace ros2_control_blue_reach_5
         if (next[i] == claimed_modes_[i] && !restarted) continue;
         changed = true;
         const auto device = static_cast<alpha::driver::DeviceId>(hw_joint_struct_[i].device_id);
-        driver_.setCurrent(0.0, device);
-        driver_.setVelocity(0.0, device);
+        transition.changed[i] = true;
+        transition.devices[i] = device;
         hw_joint_struct_[i].command_state_.effort = 0.0;
         hw_joint_struct_[i].command_state_.current = 0.0;
         control_level_[i] = next[i] == "effort" ? mode_level_t::MODE_EFFORT :
@@ -596,7 +630,24 @@ namespace ros2_control_blue_reach_5
           "%s command interface: %s", joint_names_[i].c_str(), next[i].empty() ? "disabled" : next[i].c_str());
       }
       claimed_modes_ = next;
-      if (changed) serial_budget_.reset();
+      if (changed) {
+        // The manager's switch callback never waits for transport dispatch.
+        // Supersede any in-flight batch; the worker zeros changed joints before
+        // allowing output from the newly claimed command generation.
+        std::lock_guard<std::mutex> mailbox(mailbox_mutex_);
+        transition.generation = output_generation_.fetch_add(1) + 1;
+        mode_transition_pending_.store(true);
+        pending_output_.reset();
+        if (pending_transition_) {
+          for (std::size_t i = 0; i < transition.changed.size(); ++i)
+            if (pending_transition_->changed[i]) {
+              transition.changed[i] = true;
+              transition.devices[i] = pending_transition_->devices[i];
+            }
+        }
+        pending_transition_ = transition;
+        serial_budget_.reset();
+      }
     }
     catch (const std::exception &error)
     {
@@ -609,16 +660,38 @@ namespace ros2_control_blue_reach_5
   hardware_interface::CallbackReturn ReachSystemMultiInterfaceHardware::on_activate(
       const rclcpp_lifecycle::State & /*previous_state*/)
   {
+    if (driver_.write_failed() || driver_.read_failed() ||
+        disable_requested_.load() || !disable_completed_.load()) {
+      RCLCPP_ERROR(rclcpp::get_logger("ReachSystemMultiInterfaceHardware"),
+        "Reach activation requires a healthy connection and completed disable transition");
+      return hardware_interface::CallbackReturn::FAILURE;
+    }
+    if (command_fault_) {
+      const std::lock_guard<std::mutex> lock(access_async_states_);
+      const auto now = JointFeedbackClock::Clock::now();
+      for (const auto &clock : feedback_clocks_) {
+        if (!clock.fresh(now)) {
+          RCLCPP_ERROR(rclcpp::get_logger("ReachSystemMultiInterfaceHardware"),
+            "Reach activation rejected: all joint feedback must be fresh");
+          return hardware_interface::CallbackReturn::FAILURE;
+        }
+      }
+    }
     arm_observer_worker_.reset();
     arm_observer_.reset();
+    if(!active_arm_model_.empty()){arm_observer_.parameters=casadi::DM(active_arm_model_);std::copy(active_arm_model_.begin(),active_arm_model_.end(),arm_observer_.model.begin());}
+    disturbance_metadata_.reset();
     { std::lock_guard<std::mutex> lock(access_async_states_); identification_.reset(); }
     serial_budget_.reset();
-    activated_at_ = JointFeedbackClock::Clock::now();
-    feedback_fault_ = false;
+    command_fault_ = false;
+    feedback_dropout_ = false;
     RCLCPP_INFO(
         rclcpp::get_logger("ReachSystemMultiInterfaceHardware"), "Activating... please wait...");
     try
     {
+      std::lock_guard<std::mutex> dispatch(dispatch_mutex_);
+      clear_pending_output();
+      inhibit_motion_.store(false);
       driver_.setMode(alpha::driver::Mode::MODE_STANDBY, alpha::driver::DeviceId::kAllJoints);
     }
     catch (const std::exception &e)
@@ -626,7 +699,8 @@ namespace ros2_control_blue_reach_5
       RCLCPP_ERROR(rclcpp::get_logger("ReachSystemMultiInterfaceHardware"), e.what()); // NOLINT
       return hardware_interface::CallbackReturn::ERROR;
     }
-    arm_observer_worker_ = std::make_unique<HardwareArmObserverWorker>(arm_observer_);
+    if (disturbance_estimator_enabled_)
+      arm_observer_worker_ = std::make_unique<HardwareArmObserverWorker>(arm_observer_);
     RCLCPP_INFO(
         rclcpp::get_logger("ReachSystemMultiInterfaceHardware"), "System successfully activated!");
     return hardware_interface::CallbackReturn::SUCCESS;
@@ -635,29 +709,18 @@ namespace ros2_control_blue_reach_5
   hardware_interface::CallbackReturn ReachSystemMultiInterfaceHardware::on_deactivate(
       const rclcpp_lifecycle::State & /*previous_state*/)
   {
-    arm_observer_worker_.reset();
-    arm_observer_.reset();
-    { std::lock_guard<std::mutex> lock(access_async_states_); identification_.reset(); }
-    RCLCPP_INFO(
-        rclcpp::get_logger("ReachSystemMultiInterfaceHardware"), "Deactivating... please wait...");
-    try
-    {
-      driver_.setMode(alpha::driver::Mode::MODE_DISABLE, alpha::driver::DeviceId::kAllJoints);
-    }
-    catch (const std::exception &e)
-    {
-      RCLCPP_ERROR(rclcpp::get_logger("ReachSystemMultiInterfaceHardware"), e.what()); // NOLINT
-      return hardware_interface::CallbackReturn::ERROR;
-    }
-
-    RCLCPP_INFO(rclcpp::get_logger("ReachSystemMultiInterfaceHardware"), "Successfully deactivated!");
-
+    // The manager can call this from its realtime write cycle. The transport
+    // worker owns the disable packet; leave polling and state estimation alive.
+    inhibit_motion_.store(true);
+    disable_completed_.store(false);
+    disable_requested_.store(true);
     return hardware_interface::CallbackReturn::SUCCESS;
   }
 
   hardware_interface::return_type ReachSystemMultiInterfaceHardware::read(
       const rclcpp::Time &time, const rclcpp::Duration &period)
   {
+    active_model_endpoint_.apply_pending([this](const msg::ActiveModel &m){apply_active_model(m);});
     delta_seconds = period.seconds();
     time_seconds = time.seconds();
     // Get access to the real-time states
@@ -799,19 +862,26 @@ namespace ros2_control_blue_reach_5
       hw_joint_struct_[i].current_state_.estimated_acceleration = estimated_acceleration;
       hw_joint_struct_[i].current_state_.acceleration = estimated_acceleration;
     }
-    HardwareArmObserverWorker::Sample sample;
-    sample.clocks=clocks;
-    for(int i=0;i<4;++i) {
-      sample.measurement[i]=hw_joint_struct_[i].current_state_.position;
-      sample.measurement[4+i]=hw_joint_struct_[i].current_state_.velocity;
-      sample.input[i]=hw_joint_struct_[i].current_state_.effort;
-      sample.lower[i]=hw_joint_struct_[i].limits_.position_min;
-      sample.upper[i]=hw_joint_struct_[i].limits_.position_max;
-    }
     // Controller-facing filters above stay synchronous. Only shadow diagnostics
     // consume this bounded mailbox; never wait for a serial-interval EKF here.
-    if(arm_observer_worker_)
-      arm_observer_worker_->exchange(sample,arm_observer_,JointFeedbackClock::Clock::now());
+    if(arm_observer_worker_) {
+      HardwareArmObserverWorker::Sample sample;
+      sample.clocks=clocks;
+      for(int i=0;i<4;++i) {
+        sample.measurement[i]=hw_joint_struct_[i].current_state_.position;
+        sample.measurement[4+i]=hw_joint_struct_[i].current_state_.velocity;
+        sample.input[i]=hw_joint_struct_[i].current_state_.effort;
+        sample.lower[i]=hw_joint_struct_[i].limits_.position_min;
+        sample.upper[i]=hw_joint_struct_[i].limits_.position_max;
+      }
+      const auto now=JointFeedbackClock::Clock::now();
+      const double previous_step=arm_observer_.step;
+      arm_observer_worker_->exchange(sample,arm_observer_,now);
+      if(arm_observer_.valid==1. && arm_observer_.step!=previous_step) {
+        const auto age=std::chrono::duration_cast<std::chrono::nanoseconds>(now-arm_observer_.last).count();
+        disturbance_metadata_.update(node_frames_interface_ ? node_frames_interface_->now().nanoseconds()-age : -1,arm_observer_.Q,8);
+      }
+    }
     return hardware_interface::return_type::OK;
   }
 
@@ -822,72 +892,48 @@ namespace ros2_control_blue_reach_5
     {
       const auto transport_failed = [this]() {
         if (!driver_.write_failed() && !driver_.read_failed()) return false;
-        if (!feedback_fault_)
+        if (!command_fault_)
           RCLCPP_ERROR(rclcpp::get_logger("ReachSystemMultiInterfaceHardware"),
             "Serial transport failed; hardware write cannot confirm command delivery.");
-        feedback_fault_ = true;
+        command_fault_ = true;
         return true;
       };
-      if (transport_failed()) return hardware_interface::return_type::ERROR;
+      if (transport_failed()) {
+        inhibit_motion_.store(true);
+        return hardware_interface::return_type::DEACTIVATE;
+      }
+      if (command_fault_ || inhibit_motion_.load()) return hardware_interface::return_type::DEACTIVATE;
+      if (mode_transition_pending_.load()) return hardware_interface::return_type::OK;
       const auto now = JointFeedbackClock::Clock::now();
       bool fresh = true;
-      std::ostringstream stale_signals;
       {
         const std::lock_guard<std::mutex> lock(access_async_states_);
         for (std::size_t i = 0; i < feedback_clocks_.size(); ++i)
           if (!claimed_modes_[i].empty() && !feedback_clocks_[i].fresh(now)) fresh = false;
-        // Snapshot every device on a fault: the first expired field alone cannot
-        // distinguish a device outage from a common receive/polling delay.
-        if (!fresh) for (std::size_t i = 0; i < feedback_clocks_.size(); ++i) {
-            static const char *fields[] = {"position", "velocity", "current"};
-            for (std::size_t field = 0; field < 3; ++field) {
-              const auto &clock = feedback_clocks_[i];
-              stale_signals << joint_names_[i] << '/' << fields[field] << '=';
-              if (!clock.seen[field]) stale_signals << "missing/invalid";
-              else stale_signals << std::chrono::duration<double, std::milli>(
-                now - clock.received[field]).count() << "ms";
-              stale_signals << ' ';
-            }
-          }
       }
-      if (feedback_fault_) return hardware_interface::return_type::ERROR;
       if (!fresh) {
-        if (now - activated_at_ <= std::chrono::milliseconds(500))
-          return hardware_interface::return_type::OK;  // no motion until all signals arrive
-        feedback_fault_ = true;
-        const auto now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-          now.time_since_epoch()).count();
-        stale_signals << "poll_start_age_ms=" << (now_ns - poll_started_ns_.load()) / 1e6
-                      << " poll_finish_age_ms=" << (now_ns - poll_finished_ns_.load()) / 1e6;
-        for (const auto &joint : hw_joint_struct_) {
-          const auto device = static_cast<alpha::driver::DeviceId>(joint.device_id);
-          driver_.setCurrent(0.0, device);
-          driver_.setVelocity(0.0, device);
-        }
-        RCLCPP_ERROR(rclcpp::get_logger("ReachSystemMultiInterfaceHardware"),
-          "Feedback fault (>500ms or missing/invalid): %s; zero commands sent, hardware fault latched",
-          stale_signals.str().c_str());
-        RCLCPP_ERROR(rclcpp::get_logger("ReachSystemMultiInterfaceHardware"),
-          "Serial fault trace (request_written is not device acknowledgement): %s",
-          driver_.serial_diagnostics().c_str());
-        return hardware_interface::return_type::ERROR;
+        // Suppress all further motion until explicit lifecycle reactivation.
+        inhibit_motion_.store(true);
+        feedback_dropout_ = true;
+        command_fault_ = true;
+        return hardware_interface::return_type::DEACTIVATE;
       }
       if (!serial_budget_.command_due(SerialBudget::Clock::now()))
       {
         return hardware_interface::return_type::OK;
       }
-      // Send the commands for each joint
-      for (std::size_t i = 0; i < get_hardware_info().joints.size(); i++)
+      OutputBatch output{};
+      if (hw_joint_struct_.size() > output.size()) return hardware_interface::return_type::ERROR;
+      for (std::size_t i = 0; i < hw_joint_struct_.size(); i++)
       {
         const auto &command = hw_joint_struct_[i].command_state_;
         const bool invalid_effort = control_level_[i] == mode_level_t::MODE_EFFORT && !std::isfinite(command.effort);
         const bool invalid_current = control_level_[i] == mode_level_t::MODE_CURRENT && !std::isfinite(command.current);
         if (invalid_effort || invalid_current) {
           const auto device = static_cast<alpha::driver::DeviceId>(hw_joint_struct_[i].device_id);
-          driver_.setCurrent(0.0, device);
-          driver_.setVelocity(0.0, device);
+          output[i] = {mode_level_t::MODE_CURRENT, device, 0.0};
           RCLCPP_WARN_THROTTLE(rclcpp::get_logger("ReachSystemMultiInterfaceHardware"),
-            *node_frames_interface_->get_clock(), 1000, "Non-finite command rejected for %s; zero sent", joint_names_[i].c_str());
+            *node_frames_interface_->get_clock(), 1000, "Non-finite command rejected for %s; zero requested", joint_names_[i].c_str());
           continue;
         }
         switch (control_level_[i])
@@ -903,7 +949,7 @@ namespace ros2_control_blue_reach_5
                 static_cast<alpha::driver::DeviceId>(hw_joint_struct_[i].device_id) == alpha::driver::DeviceId::kLinearJaws
                     ? hw_joint_struct_[i].command_state_.position * 1000
                     : hw_joint_struct_[i].command_state_.position;
-            driver_.setPosition(target_position, target_device);
+            output[i] = {mode_level_t::MODE_POSITION, target_device, target_position};
           }
           break;
         case mode_level_t::MODE_VELOCITY:
@@ -919,7 +965,7 @@ namespace ros2_control_blue_reach_5
                     : hw_joint_struct_[i].command_state_.velocity;
             // RCLCPP_INFO(rclcpp::get_logger("ReachSystemMultiInterfaceHardware"), "%d size is %f", static_cast<int>(target_device), target_velocity);
 
-            driver_.setVelocity(target_velocity, target_device);
+            output[i] = {mode_level_t::MODE_VELOCITY, target_device, target_velocity};
           }
           break;
         case mode_level_t::MODE_CURRENT:
@@ -931,11 +977,7 @@ namespace ros2_control_blue_reach_5
             // enforce hard limit;
             const double enforced_target_current = hw_joint_struct_[i].enforce_hard_limits(hw_joint_struct_[i].command_state_.current);
 
-            driver_.setCurrent(enforced_target_current, target_device);
-            if (enforced_target_current == 0.0)
-            {
-              driver_.setVelocity(0.0, target_device); // incase of currents leak
-            };
+            output[i] = {mode_level_t::MODE_CURRENT, target_device, enforced_target_current};
           }
           break;
         case mode_level_t::MODE_EFFORT:
@@ -976,11 +1018,7 @@ namespace ros2_control_blue_reach_5
             // enforce hard limit;
             const double enforced_target_current = hw_joint_struct_[i].enforce_hard_limits(requested_current);
             // RCLCPP_INFO(rclcpp::get_logger("ReachSystemMultiInterfaceHardware"), "effort mode::current from torque :::%f ", enforced_target_current);
-            driver_.setCurrent(enforced_target_current, target_device);
-            if (enforced_target_current == 0.0)
-            {
-              driver_.setVelocity(0.0, target_device); // incase of currents leak
-            };
+            output[i] = {mode_level_t::MODE_CURRENT, target_device, enforced_target_current};
           }
           break;
         case mode_level_t::MODE_STANDBY:
@@ -994,19 +1032,23 @@ namespace ros2_control_blue_reach_5
           break;
         }
       }
-      if (transport_failed()) return hardware_interface::return_type::ERROR;
+      submit_output(output);
+      if (transport_failed()) {
+        inhibit_motion_.store(true);
+        return hardware_interface::return_type::DEACTIVATE;
+      }
 
     }
     catch (const std::exception &error)
     {
-      feedback_fault_ = true;
+      command_fault_ = true;
       RCLCPP_ERROR(rclcpp::get_logger("ReachSystemMultiInterfaceHardware"),
         "Hardware command failed: %s", error.what());
       return hardware_interface::return_type::ERROR;
     }
-    rclcpp::Time current_time = node_frames_interface_->now();
     if (realtime_frame_transform_publisher_ && realtime_frame_transform_publisher_->trylock())
     {
+      const auto current_time = node_frames_interface_->now();
       auto &msg = realtime_frame_transform_publisher_->msg_;
       auto &transforms = msg.transforms;
 
@@ -1203,52 +1245,126 @@ namespace ros2_control_blue_reach_5
     }
   }
 
-  void ReachSystemMultiInterfaceHardware::pollState(const int freq) const
+  void ReachSystemMultiInterfaceHardware::submit_output(const OutputBatch &output)
   {
-    const std::chrono::duration<double> poll_period =
-      freq > 0 ? std::chrono::duration<double>(1.0 / static_cast<double>(freq)) : std::chrono::duration<double>(0.1);
+    std::lock_guard<std::mutex> lock(mailbox_mutex_);
+    if (mode_transition_pending_.load() || inhibit_motion_.load()) return;
+    pending_output_ = PendingOutput{output, output_generation_.load()};
+    output_stamp_ = SerialBudget::Clock::now();
+  }
 
-    while (running_.load())
+  void ReachSystemMultiInterfaceHardware::clear_pending_output()
+  {
+    std::lock_guard<std::mutex> lock(mailbox_mutex_);
+    pending_output_.reset();
+    pending_transition_.reset();
+    mode_transition_pending_.store(false);
+    output_generation_.fetch_add(1);
+  }
+
+  void ReachSystemMultiInterfaceHardware::send_pending_output()
+  {
+    std::lock_guard<std::mutex> dispatch(dispatch_mutex_);
+    std::optional<PendingOutput> batch;
     {
-      const auto started = std::chrono::steady_clock::now();
-      poll_started_ns_.store(std::chrono::duration_cast<std::chrono::nanoseconds>(
-        started.time_since_epoch()).count());
-      try
-      {
-        driver_.request(alpha::driver::PacketId::PacketID_VELOCITY, alpha::driver::DeviceId::kLinearJaws);
-        driver_.request(alpha::driver::PacketId::PacketID_VELOCITY, alpha::driver::DeviceId::kRotateEndEffector);
-        driver_.request(alpha::driver::PacketId::PacketID_VELOCITY, alpha::driver::DeviceId::kBendElbow);
-        driver_.request(alpha::driver::PacketId::PacketID_VELOCITY, alpha::driver::DeviceId::kBendShoulder);
-        driver_.request(alpha::driver::PacketId::PacketID_VELOCITY, alpha::driver::DeviceId::kRotateBase);
-
-        driver_.request(alpha::driver::PacketId::PacketID_POSITION, alpha::driver::DeviceId::kLinearJaws);
-        driver_.request(alpha::driver::PacketId::PacketID_POSITION, alpha::driver::DeviceId::kRotateEndEffector);
-        driver_.request(alpha::driver::PacketId::PacketID_POSITION, alpha::driver::DeviceId::kBendElbow);
-        driver_.request(alpha::driver::PacketId::PacketID_POSITION, alpha::driver::DeviceId::kBendShoulder);
-        driver_.request(alpha::driver::PacketId::PacketID_POSITION, alpha::driver::DeviceId::kRotateBase);
-
-        driver_.request(alpha::driver::PacketId::PacketID_CURRENT, alpha::driver::DeviceId::kLinearJaws);
-        driver_.request(alpha::driver::PacketId::PacketID_CURRENT, alpha::driver::DeviceId::kRotateEndEffector);
-        driver_.request(alpha::driver::PacketId::PacketID_CURRENT, alpha::driver::DeviceId::kBendElbow);
-        driver_.request(alpha::driver::PacketId::PacketID_CURRENT, alpha::driver::DeviceId::kBendShoulder);
-        driver_.request(alpha::driver::PacketId::PacketID_CURRENT, alpha::driver::DeviceId::kRotateBase);
-
+      std::lock_guard<std::mutex> lock(mailbox_mutex_);
+      if (SerialBudget::Clock::now() - output_stamp_ > std::chrono::milliseconds(50))
+        pending_output_.reset();
+      batch.swap(pending_output_);
+    }
+    if (!batch) return;
+    for (const auto &joint : batch->joints) {
+      if (batch->generation != output_generation_.load() || mode_transition_pending_.load()) return;
+      if (!running_.load() || inhibit_motion_.load() || driver_.write_failed() || driver_.read_failed()) return;
+      switch (joint.mode) {
+        case mode_level_t::MODE_CURRENT:
+          driver_.setCurrent(joint.value, joint.device);
+          if (joint.value == 0.) driver_.setVelocity(0., joint.device);
+          break;
+        case mode_level_t::MODE_POSITION: driver_.setPosition(joint.value, joint.device); break;
+        case mode_level_t::MODE_VELOCITY: driver_.setVelocity(joint.value, joint.device); break;
+        default: break;
       }
-      catch (const std::exception &error)
-      {
-        RCLCPP_ERROR(rclcpp::get_logger("ReachSystemMultiInterfaceHardware"),
-          "Serial feedback requests stopped: %s", error.what());
-        return;
-      }
+    }
+  }
 
-      const auto finished = std::chrono::steady_clock::now();
-      poll_finished_ns_.store(std::chrono::duration_cast<std::chrono::nanoseconds>(
-        finished.time_since_epoch()).count());
-      const auto elapsed_ms = std::chrono::duration<double, std::milli>(finished - started).count();
-      if (elapsed_ms > 100.)
-        RCLCPP_WARN(rclcpp::get_logger("ReachSystemMultiInterfaceHardware"),
-          "Serial request batch delayed: %.1fms for 15 feedback requests", elapsed_ms);
-      std::this_thread::sleep_for(poll_period);
+  void ReachSystemMultiInterfaceHardware::send_pending_transition()
+  {
+    std::lock_guard<std::mutex> dispatch(dispatch_mutex_);
+    std::optional<ModeTransition> transition;
+    {
+      std::lock_guard<std::mutex> mailbox(mailbox_mutex_);
+      transition.swap(pending_transition_);
+    }
+    if (!transition || inhibit_motion_.load()) return;
+    for (std::size_t i = 0; i < transition->changed.size(); ++i) {
+      if (!running_.load() || inhibit_motion_.load()) return;
+      if (!transition->changed[i]) continue;
+      driver_.setCurrent(0.0, transition->devices[i]);
+      driver_.setVelocity(0.0, transition->devices[i]);
+    }
+    std::lock_guard<std::mutex> mailbox(mailbox_mutex_);
+    if (transition->generation == output_generation_.load())
+      mode_transition_pending_.store(false);
+  }
+
+  void ReachSystemMultiInterfaceHardware::send_requested_disable()
+  {
+    if (!disable_requested_.exchange(false)) return;
+    std::lock_guard<std::mutex> dispatch(dispatch_mutex_);
+    clear_pending_output();
+    driver_.setMode(alpha::driver::Mode::MODE_DISABLE, alpha::driver::DeviceId::kAllJoints);
+    if (feedback_dropout_) {
+      RCLCPP_ERROR(rclcpp::get_logger("ReachSystemMultiInterfaceHardware"),
+        "Reach feedback stale or invalid; motion inhibited; explicit reactivation required. %s",
+        driver_.serial_diagnostics().c_str());
+    }
+    RCLCPP_INFO(rclcpp::get_logger("ReachSystemMultiInterfaceHardware"),
+      "Reach motion inhibited; disable packet written; feedback polling continues");
+    disable_completed_.store(true);
+  }
+
+  void ReachSystemMultiInterfaceHardware::pollState(int freq)
+  {
+    using namespace alpha::driver;
+    const std::chrono::duration<double> period(1. / std::max(1, freq));
+    auto last_poll = SerialBudget::Clock::now() - std::chrono::seconds(1);
+    bool last_batch_was_poll = false;
+    try {
+      while (running_.load()) {
+        send_requested_disable();
+        send_pending_transition();
+        const auto now = SerialBudget::Clock::now();
+        if (driver_.ready_for_periodic_batch()) {
+          bool fresh_output = false;
+          {
+            std::lock_guard<std::mutex> mailbox(mailbox_mutex_);
+            fresh_output = pending_output_.has_value() &&
+              now - output_stamp_ <= std::chrono::milliseconds(50) &&
+              !mode_transition_pending_.load() && !inhibit_motion_.load();
+          }
+          // Under delayed transport every admitted slot may already be past
+          // the next poll deadline. Alternate overdue polls with fresh queued
+          // output so neither stream can monopolize those scarce slots.
+          if (now - last_poll >= period && !(last_batch_was_poll && fresh_output)) {
+            last_poll = now;
+            for (auto field : {PacketId::PacketID_VELOCITY, PacketId::PacketID_POSITION,
+                               PacketId::PacketID_CURRENT}) {
+              for (unsigned id = 1; id <= 5 && running_.load(); ++id)
+                driver_.request(field, static_cast<DeviceId>(id));
+            }
+            last_batch_was_poll = true;
+          } else if (fresh_output) {
+            send_pending_output();
+            last_batch_was_poll = false;
+          }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+    } catch (const std::exception &error) {
+      inhibit_motion_.store(true);
+      RCLCPP_ERROR(rclcpp::get_logger("ReachSystemMultiInterfaceHardware"),
+        "Reach transport worker stopped: %s", error.what());
     }
   }
 
@@ -1275,6 +1391,11 @@ namespace ros2_control_blue_reach_5
       {
         RCLCPP_WARN(rclcpp::get_logger("ReachSystemMultiInterfaceHardware"),
           "Could not send disable during Reach cleanup: %s", e.what());
+      }
+      if (feedback_dropout_) {
+        RCLCPP_ERROR(rclcpp::get_logger("ReachSystemMultiInterfaceHardware"),
+          "Claimed-joint feedback stale or invalid. Motion inhibited. %s",
+          driver_.serial_diagnostics().c_str());
       }
       try
       {
@@ -1311,9 +1432,18 @@ namespace ros2_control_blue_reach_5
       spin_thread_.join();
     }
     executor_.reset();
+    active_model_endpoint_.stop();
     node_frames_interface_.reset();
   }
 
+
+  void ReachSystemMultiInterfaceHardware::apply_active_model(const msg::ActiveModel &model)
+  {
+    active_arm_model_.assign(model.arm_parameters.begin(),model.arm_parameters.end());
+    arm_observer_.parameters=casadi::DM(active_arm_model_);
+    std::copy(active_arm_model_.begin(),active_arm_model_.end(),arm_observer_.model.begin());
+    // Kinematic feedback and calibrated current-to-torque conversion are unchanged.
+  }
 } // namespace ros2_control_blue_reach_5
 
 #include "pluginlib/class_list_macros.hpp"
