@@ -33,11 +33,8 @@ Main menu groups:
 - ``Waypoints``: add, delete, clear, or stop vehicle waypoint missions.
 - ``Path Planner``: select the active robot's planner backend, currently
   ``Bitstar``, ``RRTstar``, or ``RRTConnect``.
-- ``Dynamic Obstacles``: add a generated spherical obstacle ahead of the
-  selected robot's active path, clear dynamic obstacles, enable/disable dynamic
-  replanning, and print replanning status. ``Add Path Obstacle`` requires an
-  active planned path and enables dynamic replanning if it is not already
-  active. ``Clear Obstacles`` removes all dynamic obstacles from the simulator.
+- ``Environment``: load a simulation scene.
+- ``Obstacle marker``: show the obstacle editor in RViz.
 - ``Cmd Replay``: select the active robot's replay profile, reset/play, and
   stop replay. See :doc:`replay_and_experiments` for profile format and
   experiment logging.
@@ -52,6 +49,30 @@ Main menu groups:
   Requests for hardware namespaces are rejected with a log message.
 - ``Robot Control``: select controller, control space, and IK settings for the
   active robot.
+
+Whole-Body Planning
+~~~~~~~~~~~~~~~~~~~
+
+1. Select a simulated robot from ``Robots``.
+2. Choose a feedback controller such as ``PID`` or ``InvDyn`` from
+   ``Robot Control > Controller``.
+3. Select ``Robot Control > Control Space > task_space``, then
+   ``Task Planner > WholeBodyRRTConnect``.
+4. Move the end-effector target marker to the desired pose.
+5. Select ``Plan & Execute`` from the target marker menu. Use
+   ``Stop Execution`` to stop the movement.
+
+Scenes and Obstacles
+~~~~~~~~~~~~~~~~~~~~
+
+1. Select a scene from ``Environment``. Wait for it to be checked in the menu.
+2. Select ``Obstacle marker`` to show the obstacle preview.
+3. Right-click the preview and select
+   ``Select obstacle > New obstacle (preview)``.
+4. Choose the shape and size from ``Obstacle settings (preview)``, then drag
+   the marker into position and select ``Add obstacle``.
+5. To edit it, pick its name from ``Select obstacle``, make your changes, and
+   choose ``Update selected obstacle``.
 
 Feedback Control and Replay
 ---------------------------
@@ -82,6 +103,14 @@ Controller notes:
   to actuation, with feedback terms correcting model and state-estimation
   errors. The manipulator model comes from ``Floating-KinDyn-Graph``; the
   vehicle model comes from ``diff_uv``.
+
+Tune a Controller
+~~~~~~~~~~~~~~~~~
+
+1. Select the robot from ``Robots`` and its controller from
+   ``Robot Control > Controller``.
+2. Open ``Robot Control > Controller > Tune controller…``.
+3. Edit the gains, select ``Apply``, and check the values shown in the panel.
 
 Waypoint Menu
 -------------
