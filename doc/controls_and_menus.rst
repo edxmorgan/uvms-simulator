@@ -198,6 +198,11 @@ quaternion order; arm slots are e/d/c/b and angles are radians. These are solver
 and reference diagnostics, not evidence that the physical robot reached the goal.
 Share the records with one request ID when investigating unexpected behavior.
 
+Obstacle editing belongs to the separate source-owned obstacle menu, not the
+selected robot menu. Frontends supply pose, dimensions and geometry through
+``/dynamic_obstacle_sim_node/edit_dynamic_obstacles``. No active vehicle path is
+required. Obstacle behavior and dynamic replanning are separate selections.
+
 Feedback Control and Replay
 ---------------------------
 
