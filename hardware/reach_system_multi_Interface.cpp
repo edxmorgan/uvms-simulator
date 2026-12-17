@@ -122,19 +122,9 @@ namespace ros2_control_blue_reach_5
     active_arm_model_.clear();
     arm_observer_worker_.reset();
     arm_observer_.reset();
-    if(!active_arm_model_.empty()){arm_observer_.parameters=casadi::DM(active_arm_model_);std::copy(active_arm_model_.begin(),active_arm_model_.end(),arm_observer_.model.begin());}
     arm_observer_.predict = casadi::Function();
     arm_observer_.update = casadi::Function();
-    if (disturbance_estimator_enabled_) {
-      arm_observer_.predict = utils_service.load_casadi_fun(
-        "arm_disturbance_ekf_predict_locked", "libmDisturbanceEKF_next.so");
-      arm_observer_.update = utils_service.load_casadi_fun(
-        "arm_disturbance_ekf_update_limited", "libmDisturbanceEKF_next.so");
-      RCLCPP_WARN(rclcpp::get_logger("ReachSystemMultiInterfaceHardware"),
-        "Augmented arm EKF enabled in SHADOW mode: nominal model/noise require hardware calibration; compensation admission disabled");
-    }
     disturbance_metadata_.reset();
-    { std::lock_guard<std::mutex> lock(access_async_states_); identification_.reset(); }
     utils_service.forward_kinematics_com = utils_service.load_casadi_fun("fkcomeval", "libFKcom.so");
     robot_prefix = get_hardware_info().hardware_parameters.at("prefix");
     const std::array<std::string,5> expected_axes{"e","d","c","b","a"};
@@ -233,11 +223,11 @@ namespace ros2_control_blue_reach_5
     for (const hardware_interface::ComponentInfo &gpio : get_hardware_info().gpios)
     {
       // Same disturbance telemetry contract as the simulated arm.
-      if (gpio.state_interfaces.size() != 190)
+      if (gpio.state_interfaces.size() != 148)
       {
         RCLCPP_FATAL(
             rclcpp::get_logger("ReachSystemMultiInterfaceHardware"),
-            "GPIO '%s'has %zu state interfaces. 190 expected.", gpio.name.c_str(),
+            "GPIO '%s'has %zu state interfaces. 148 expected.", gpio.name.c_str(),
             gpio.state_interfaces.size());
         return hardware_interface::CallbackReturn::ERROR;
       }
@@ -530,17 +520,6 @@ namespace ros2_control_blue_reach_5
     const auto add = [&](const std::string &name, double *value) {
       state_interfaces.emplace_back(get_hardware_info().gpios[0].name, name, value);
     };
-    auto id = [&](const std::string &name, double &v) { add("identification."+name, &v); };
-    id("time", identification_snapshot_.time);
-    id("supported", identification_snapshot_.supported);
-    for(int j=0;j<5;++j) {
-      id("position."+std::to_string(j), identification_snapshot_.position[j]);
-      id("velocity."+std::to_string(j), identification_snapshot_.velocity[j]);
-      id("impulse."+std::to_string(j), identification_snapshot_.impulse[j]);
-      id("generation."+std::to_string(j), identification_snapshot_.generation[j]);
-      id("valid."+std::to_string(j), identification_snapshot_.valid[j]);
-    }
-    for(int j=0;j<15;++j) id("context."+std::to_string(j), identification_snapshot_.context[j]);
     // Legacy names retained for layout compatibility; on hardware these count
     // accepted serial snapshots and estimator lifecycle generations, not sim ticks.
     add("sim_step", &arm_observer_.sample_step);
@@ -681,7 +660,6 @@ namespace ros2_control_blue_reach_5
     arm_observer_.reset();
     if(!active_arm_model_.empty()){arm_observer_.parameters=casadi::DM(active_arm_model_);std::copy(active_arm_model_.begin(),active_arm_model_.end(),arm_observer_.model.begin());}
     disturbance_metadata_.reset();
-    { std::lock_guard<std::mutex> lock(access_async_states_); identification_.reset(); }
     serial_budget_.reset();
     command_fault_ = false;
     feedback_dropout_ = false;
@@ -765,14 +743,6 @@ namespace ros2_control_blue_reach_5
       hw_joint_struct_[i].current_state_.sim_period = delta_seconds;
     };
 
-    std::array<double,4> id_lower{}, id_upper{};
-    for(int j=0;j<4;++j) {
-      id_lower[j]=hw_joint_struct_[j].limits_.position_min;
-      id_upper[j]=hw_joint_struct_[j].limits_.position_max;
-    }
-    identification_.snapshot(std::chrono::duration<double>(JointFeedbackClock::Clock::now().time_since_epoch()).count(), id_lower, id_upper);
-    identification_snapshot_=identification_.sample;
-    if(payload_mass!=0) identification_snapshot_.supported=0;
     std::array<JointFeedbackClock,5> filter_clocks;
     std::copy(feedback_clocks_.begin(), feedback_clocks_.end(), filter_clocks.begin());
     std::array<JointFeedbackClock,4> clocks;
@@ -1160,8 +1130,6 @@ namespace ros2_control_blue_reach_5
     if (it != hw_joint_struct_ref.end())
     {
       if (std::isfinite(position)) it->async_state_.position = position;
-      identification_.update(std::distance(hw_joint_struct_ref.begin(), it), 0,
-        std::chrono::duration<double>(JointFeedbackClock::Clock::now().time_since_epoch()).count(), position);
       if (std::isfinite(position))
         feedback_clocks_[std::distance(hw_joint_struct_ref.begin(), it)].update(0, JointFeedbackClock::Clock::now());
       else feedback_clocks_[std::distance(hw_joint_struct_ref.begin(), it)].seen[0] = false;
@@ -1194,8 +1162,6 @@ namespace ros2_control_blue_reach_5
     if (it != hw_joint_struct_ref.end())
     {
       if (std::isfinite(velocity)) it->async_state_.velocity = velocity;
-      identification_.update(std::distance(hw_joint_struct_ref.begin(), it), 1,
-        std::chrono::duration<double>(JointFeedbackClock::Clock::now().time_since_epoch()).count(), velocity);
       if (std::isfinite(velocity))
         feedback_clocks_[std::distance(hw_joint_struct_ref.begin(), it)].update(1, JointFeedbackClock::Clock::now());
       else feedback_clocks_[std::distance(hw_joint_struct_ref.begin(), it)].seen[1] = false;
@@ -1228,17 +1194,6 @@ namespace ros2_control_blue_reach_5
     if (it != hw_joint_struct_ref.end())
     {
       if (std::isfinite(current)) it->async_state_.current = current;
-      const auto index=std::distance(hw_joint_struct_ref.begin(), it);
-      if(index<4) {
-        // Preserve measured motor effort for identification, including at rest.
-        // Friction/load rejection belongs to the model/validation, not a deadband
-        // applied to the independent current measurement.
-        const double torque=arm_actuator_model::current_to_motor_torque(
-          it->actuator_Properties_.kt, double(current));
-        identification_.update(index,2,
-          std::chrono::duration<double>(JointFeedbackClock::Clock::now().time_since_epoch()).count(),torque);
-      }
-
       if (std::isfinite(current))
         feedback_clocks_[std::distance(hw_joint_struct_ref.begin(), it)].update(2, JointFeedbackClock::Clock::now());
       else feedback_clocks_[std::distance(hw_joint_struct_ref.begin(), it)].seen[2] = false;

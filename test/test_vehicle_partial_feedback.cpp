@@ -400,7 +400,6 @@ struct HardwareEstimatorTestAccess {
     EXPECT_TRUE(h.navigation_sensors_valid_);
     EXPECT_EQ(h.estimator_valid_,0.0);
     EXPECT_EQ(h.navigation_validity_, (std::array<double,4>{1.,1.,0.,1.}));
-    EXPECT_EQ(h.identification_sample_.valid,0.0);
     EXPECT_NEAR(h.hw_vehicle_struct.estimate_state_.position_z,.1,1e-8);
     EXPECT_NEAR(h.hw_vehicle_struct.estimate_state_.roll,.2,1e-8);
     EXPECT_NEAR(h.hw_vehicle_struct.estimate_state_.pitch,-.1,1e-8);
@@ -419,7 +418,6 @@ struct HardwareEstimatorTestAccess {
     EXPECT_EQ(read_hardware(h,rclcpp::Time(3),rclcpp::Duration::from_seconds(.01)),hardware_interface::return_type::OK);
     EXPECT_EQ(h.estimator_valid_,0.0);
     EXPECT_TRUE(h.navigation_sensors_valid_);
-    EXPECT_EQ(h.identification_sample_.valid,0.0);
     EXPECT_NEAR(double(DM::norm_inf(h.x_est_(casadi::Slice(12,18))-disturbance)),0.,1e-12);
     // DVL recovery is sensor-driven in BOTH manual and non-manual launches.
     for (const bool manual : {false, true}) {
@@ -1011,9 +1009,6 @@ struct SimEstimatorTestAccess {
     h.reset_vehicle_estimators();h.x_est_(2)=1.;h.x_est_(6)=.5;h.x_est_(12)=8.;
     h.ekf_process_covariance_=DM::eye(18)*.001;h.ekf_measurement_covariance_=DM::eye(7)*.001;
     const DM nominal=h.estimator_nominal_parameters_;h.vehicle_parameters_new={DM(123.)};
-    SimVehicleSystemMultiInterfaceHardware::Identification candidate;candidate.retained_available=candidate.retained_valid=true;
-    h.receive_retained_model(candidate);h.apply_retained_model();
-    EXPECT_EQ(double(h.x_est_(12)),8.);EXPECT_FALSE(h.pending_retained_model_);
     msg::ActiveModel m;m.state_estimator="disturbance_ekf";
     for(int i=0;i<33;++i)m.vehicle_parameters[i]=double(nominal(i));
     m.vehicle_parameters[0]*=1.5;

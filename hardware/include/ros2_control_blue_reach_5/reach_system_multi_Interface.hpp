@@ -46,7 +46,6 @@
 #include "ros2_control_blue_reach_5/serial_budget.hpp"
 #include "ros2_control_blue_reach_5/command_safety.hpp"
 #include "ros2_control_blue_reach_5/hardware_arm_observer.hpp"
-#include "ros2_control_blue_reach_5/hardware_arm_identification.hpp"
 #include "ros2_control_blue_reach_5/packet.hpp"
 #include "ros2_control_blue_reach_5/joint.hpp"
 #include "ros2_control_blue_reach_5/state.hpp"
@@ -148,8 +147,6 @@ namespace ros2_control_blue_reach_5
     HardwareArmObserver arm_observer_;
         DisturbanceStateMetadata<4> disturbance_metadata_;
     std::unique_ptr<HardwareArmObserverWorker> arm_observer_worker_;
-    uvms::arm_identification::HardwareMeasurements identification_;
-    uvms::arm_identification::Sample identification_snapshot_;
 
     enum class mode_level_t
     {

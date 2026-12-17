@@ -149,10 +149,8 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/SimManipulatorDynamics.msg"
   "msg/BatchCommand.msg"
   "msg/BatchObservation.msg"
-  "msg/VehicleIdentification.msg"
   "msg/ActiveModel.msg"
   "srv/SetActiveModel.srv"
-  "msg/ArmIdentification.msg"
   "srv/ResetBatchSim.srv"
   "srv/ResetSimUvms.srv"
   "srv/SetSimCameraDynamics.srv"
@@ -173,13 +171,6 @@ message(STATUS "GStreamer App include dirs: ${GSTREAMER_APP_INCLUDE_DIRS}")
 message(STATUS "GStreamer App libraries: ${GSTREAMER_APP_LIBRARIES}")
 # --- End GStreamer additions ---
 
-add_library(uvms_arm_model STATIC hardware/arm_identification_window.cpp
-  hardware/generated/arm_identification/arm_regressor.c)
-target_include_directories(uvms_arm_model PUBLIC hardware/include PRIVATE hardware/generated/arm_identification)
-target_link_libraries(uvms_arm_model PUBLIC Eigen3::Eigen)
-target_compile_features(uvms_arm_model PUBLIC cxx_std_17)
-target_compile_options(uvms_arm_model PRIVATE -O2)
-set_target_properties(uvms_arm_model PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 set(PROJECT_LIB ${PROJECT_NAME}_hardware)
 set(BATCH_UVMS_CORE_LIB ${PROJECT_NAME}_batch_uvms_core)
@@ -229,7 +220,6 @@ add_library(
 )
 
 rosidl_get_typesupport_target(cpp_typesupport_target ${PROJECT_NAME} "rosidl_typesupport_cpp")
-include(hardware/vehicle_identification.cmake)
 target_link_libraries(${PROJECT_LIB} PUBLIC "${cpp_typesupport_target}")
 
 target_link_libraries(${PROJECT_LIB} PUBLIC ${UVMS_CASADI_TARGET} ${BATCH_UVMS_CORE_LIB})
@@ -246,8 +236,6 @@ ament_target_dependencies(
   ${PROJECT_LIB} PUBLIC
   ${THIS_PACKAGE_INCLUDE_DEPENDS}
 )
-target_sources(${PROJECT_LIB} PRIVATE hardware/arm_identified_model_feedback.cpp)
-target_link_libraries(${PROJECT_LIB} PRIVATE uvms_arm_model)
 set_target_properties(${PROJECT_LIB} PROPERTIES OUTPUT_NAME ${PROJECT_NAME})
 
 # Causes the visibility macros to use dllexport rather than dllimport,
@@ -389,10 +377,6 @@ if(BUILD_TESTING)
     APPEND_ENV PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR})
   ament_add_pytest_test(test_mavros_telemetry test/test_mavros_telemetry.py
     APPEND_ENV "PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}")
-  ament_add_pytest_test(test_model_store test/test_model_store.py
-    APPEND_ENV "PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}")
-  ament_add_pytest_test(test_calibration_models test/test_calibration_models.py
-    APPEND_ENV "PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}")
   ament_add_pytest_test(test_vehicle_interface_contract test/test_vehicle_interface_contract.py
     APPEND_ENV "PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}")
   ament_add_pytest_test(test_rviz_pointcloud_qos test/test_rviz_pointcloud_qos.py
@@ -404,17 +388,7 @@ if(BUILD_TESTING)
   ament_add_pytest_test(test_obstacle_description test/test_obstacle_description.py
     APPEND_ENV "PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}")
   find_package(ament_cmake_gtest REQUIRED)
-  if(UVMS_BUILD_VEHICLE_IDENTIFIER)
-    ament_add_gtest(test_identification_solver test/test_identification_solver.cpp)
-    target_link_libraries(test_identification_solver uvms_vehicle_identifier ${PROJECT_LIB})
-    target_include_directories(test_identification_solver PRIVATE hardware/generated/vehicle_identification)
-  endif()
 
-  if(UVMS_BUILD_ARM_IDENTIFIER)
-    ament_add_gtest(test_arm_identification test/test_arm_identification.cpp)
-    target_link_libraries(test_arm_identification uvms_arm_identifier ${PROJECT_LIB})
-    target_compile_definitions(test_arm_identification PRIVATE TEST_CASADI_DIR="${PROJECT_SOURCE_DIR}/casadi_lib")
-  endif()
 
   ament_add_gtest(test_dvl_driver test/test_dvl_driver.cpp)
   target_link_libraries(test_dvl_driver ${PROJECT_LIB})
@@ -425,8 +399,6 @@ if(BUILD_TESTING)
   target_compile_definitions(test_vehicle_partial_feedback PRIVATE TEST_CASADI_DIR="${PROJECT_SOURCE_DIR}/casadi_lib")
   ament_add_gtest(test_vehicle_disturbance_noise_adaptation test/test_vehicle_disturbance_noise_adaptation.cpp)
   target_link_libraries(test_vehicle_disturbance_noise_adaptation ${PROJECT_LIB})
-  ament_add_gtest(test_arm_identified_model_feedback test/test_arm_identified_model_feedback.cpp)
-  target_link_libraries(test_arm_identified_model_feedback ${PROJECT_LIB} uvms_arm_model)
   ament_add_gtest(test_active_model test/test_active_model.cpp)
   target_link_libraries(test_active_model ${PROJECT_LIB})
   ament_add_gtest(test_arm_disturbance_ekf test/test_arm_disturbance_ekf.cpp)
@@ -435,15 +407,6 @@ if(BUILD_TESTING)
   ament_add_gtest(test_hardware_arm_observer test/test_hardware_arm_observer.cpp)
   target_link_libraries(test_hardware_arm_observer ${PROJECT_LIB})
   target_compile_definitions(test_hardware_arm_observer PRIVATE TEST_CASADI_DIR="${PROJECT_SOURCE_DIR}/casadi_lib")
-  # Retention safety rules are testable without a MOSEK SDK or license.
-  ament_add_gtest(test_identification_retention test/test_identification_retention.cpp
-    hardware/vehicle_identification_retention.cpp
-    hardware/vehicle_identification_window.cpp
-    hardware/generated/vehicle_identification/vehicle_regressor.c)
-  target_include_directories(test_identification_retention PRIVATE hardware/include
-    hardware/generated/vehicle_identification)
-  target_link_libraries(test_identification_retention Eigen3::Eigen)
-  target_compile_features(test_identification_retention PRIVATE cxx_std_17)
   ament_add_gtest(test_serial_budget test/test_serial_budget.cpp
     hardware/packet.cpp hardware/cobs.cpp hardware/crc.cpp)
   target_include_directories(test_serial_budget PRIVATE hardware/include)
@@ -456,8 +419,6 @@ if(BUILD_TESTING)
   ament_add_gtest(test_reach_lifecycle test/test_reach_lifecycle.cpp)
   target_link_libraries(test_reach_lifecycle ${PROJECT_LIB} util)
 
-  ament_add_gtest(test_hardware_arm_identification test/test_hardware_arm_identification.cpp)
-  target_include_directories(test_hardware_arm_identification PRIVATE hardware/include)
   ament_add_gtest(test_command_safety test/test_command_safety.cpp)
   target_include_directories(test_command_safety PRIVATE hardware/include)
   ament_add_gtest(test_arm_actuator_model test/test_arm_actuator_model.cpp)

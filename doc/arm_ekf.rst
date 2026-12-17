@@ -2,7 +2,9 @@ Arm simulator and augmented disturbance EKF
 ===========================================
 
 The four arm coordinates use the plant's nominal rigid-body, gravity, friction,
-payload and lock equations. The gripper retains its separate scalar filter.
+payload and lock equations. With the optional disturbance EKF active, the
+gripper uses a separate position and velocity observer backed by the shared
+model. The default kinematic Kalman mode estimates all five joints.
 The augmented state is position (4), velocity (4), and external joint torque (4),
 in radians, rad/s and Nm. Applied actuator torque is after current conversion
 and saturation; injected external load goes to the plant only.
@@ -53,9 +55,8 @@ locked/contact rows are still excluded. Vehicle-arm cross-covariance is not
 available, so their fusion explicitly retains an independence approximation.
 Posterior covariance is model-dependent, not a calibrated accuracy guarantee.
 
-The hardware adapter uses the same generated filter with fresh, bounded-skew
-sample timing and contact guards. It remains observation-only. Simulation tests
-do not validate physical torque calibration or mechanical locking assumptions.
+Physical arm launches use the kinematic Kalman estimator. The observation-only
+hardware adapter is covered by tests for sample timing and contact guards.
 
 Reproduction
 ------------

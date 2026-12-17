@@ -11,7 +11,7 @@
 #include <rclcpp/rclcpp.hpp>
 #include "ros2_control_blue_reach_5/msg/active_model.hpp"
 #include "ros2_control_blue_reach_5/srv/set_active_model.hpp"
-#include "ros2_control_blue_reach_5/identified_arm_model.hpp"
+#include "ros2_control_blue_reach_5/arm_observer_model.hpp"
 
 namespace ros2_control_blue_reach_5 {
 // Kalman acceleration and EKF disturbance occupy different last-six coordinates.
@@ -42,9 +42,8 @@ class ActiveModelEndpoint {
       throw std::invalid_argument("Active model identity/revision/hash mismatch");
     if(m.state_estimator!="kinematic_kalman" && m.state_estimator!="disturbance_ekf")
       throw std::invalid_argument("Unknown state estimator");
-    if(m.state_estimator=="disturbance_ekf" && (!ekf_supported ||
-       (arm?!(m.arm_calibrated&&m.gripper_calibrated):!m.vehicle_calibrated)))
-      throw std::invalid_argument("EKF requires a validated model and a qualified observer implementation");
+    if(m.state_estimator=="disturbance_ekf" && !ekf_supported)
+      throw std::invalid_argument("Disturbance EKF is unsupported by this observer");
     for(const auto &v:{std::vector<double>(m.vehicle_parameters.begin(),m.vehicle_parameters.end()),
                       std::vector<double>(m.arm_parameters.begin(),m.arm_parameters.end()),
                       std::vector<double>(m.gripper_parameters.begin(),m.gripper_parameters.end())})
@@ -64,8 +63,8 @@ class ActiveModelEndpoint {
       for(int k=0;k<6;++k)theta[12*j+4+k]=m.arm_parameters[16+6*j+k];
       theta[12*j+10]=m.arm_parameters[40+j];theta[12*j+11]=m.arm_parameters[44+j];
     }
-    if(!uvms::arm_identification::physical(theta,false) ||
-       !uvms::arm_identification::physical(std::vector<double>(m.gripper_parameters.begin(),m.gripper_parameters.end()),true))
+    if(!uvms::arm_model::physical(theta,false) ||
+       !uvms::arm_model::physical(std::vector<double>(m.gripper_parameters.begin(),m.gripper_parameters.end()),true))
       throw std::invalid_argument("Nonphysical arm/gripper model");
   }
   void handle(const Service::Request &request,Service::Response &response) {

@@ -1,4 +1,3 @@
-#include "ros2_control_blue_reach_5/calibration_admission.hpp"
 #include "ros2_control_blue_reach_5/dynamics_validation.hpp"
 // Copyright (C) 2024 Edward Morgan
 //
@@ -219,80 +218,22 @@ namespace ros2_control_blue_reach_5
                 disturbance_covariance_[6*(i-12)+j]=double(P_est_(i,12+j));
         }
         restore_nominal_estimator_model();
-        pending_retained_model_.reset();
-        if (node_topics_interface_) estimator_model_reset_stamp_ = node_topics_interface_->now();
     }
 
     void SimVehicleSystemMultiInterfaceHardware::restore_nominal_estimator_model()
     {
         if (use_disturbance_ekf_) noise_adaptation_.reset(use_disturbance_ekf_ ? Q_ : ekf_process_covariance_);
         ++evaluation_reset_sequence_;
-        const auto parameters = calibrated_estimator_parameters_.empty() ?
-            pack_vehicle_dynamics(default_vehicle_dynamics()) : calibrated_estimator_parameters_;
+        const auto parameters = shared_estimator_parameters_.empty() ?
+            pack_vehicle_dynamics(default_vehicle_dynamics()) : shared_estimator_parameters_;
         estimator_nominal_parameters_ = casadi::DM(parameters);
         std::copy(parameters.begin(), parameters.end(), estimator_model_readback_.begin());
-        estimator_model_retained_ = 0.;
-        estimator_model_epoch_ = estimator_model_accepted_time_ = -1.;
-        estimator_model_net_weight_only_ = false;
         for (int i = 12; use_disturbance_ekf_ && i < 18; ++i) {
             x_est_(i) = 0.;
             for (int j = 0; j < 18; ++j) P_est_(i,j) = P_est_(j,i) = 0.;
             P_est_(i,i) = 1.;
         }
         estimated_disturbance_.fill(0.);
-    }
-
-    void SimVehicleSystemMultiInterfaceHardware::receive_retained_model(const Identification &m)
-    {
-        return; // Only explicit active-model transactions may change the observer model.
-        std::lock_guard<std::mutex> lock(simulation_state_mutex_);
-        const auto stamp = rclcpp::Time(m.stamp);
-        const double age = (node_topics_interface_->now() - stamp).seconds();
-        if (m.hardware_measurements || m.joint != hw_vehicle_struct.robot_prefix + "IOs" ||
-            !m.retained_available || !m.retained_valid ||
-            m.source_generation != sim_generation_ || m.epoch >= (1ULL << 53) ||
-            stamp < estimator_model_reset_stamp_ || age < 0. || age > 3. ||
-            !std::isfinite(m.retained_accepted_time) || m.retained_accepted_time < 0. ||
-            m.retained_accepted_time > hw_vehicle_struct.sim_time) return;
-        if (estimator_model_retained_ == 1. &&
-            m.retained_accepted_time < estimator_model_accepted_time_) return;
-        const auto &p = m.retained_parameters;
-        for (double v : p) if (!std::isfinite(v)) return;
-        if (std::abs(p[3]-p[6]) > 1e-8 || std::abs(p[4]-p[5]) > 1e-8 ||
-            p[0]<=0 || p[1]<=0 || p[2]<=0 || p[7]<=0 || p[8]<=0 || p[9]<=0 ||
-            p[0]*p[8]-p[3]*p[3]<=0 || p[1]*p[7]-p[4]*p[4]<=0 ||
-            p[10]<=0 || p[11]<0) return;
-        for (int i=15; i<27; ++i) if (p[i]>0.) return;
-        pending_retained_model_ = m;
-        retained_model_received_ = std::chrono::steady_clock::now();
-    }
-
-    void SimVehicleSystemMultiInterfaceHardware::apply_retained_model()
-    {
-        return; // Only registry commits update the active observer model.
-
-        if (!use_disturbance_ekf_) return;
-        // Net weight is sufficient only in the identified submerged/surface regime.
-        const bool above_water = hw_vehicle_struct.depth_from_pressure2 < 0. || double(x_est_(2)) < 0.;
-        if (estimator_model_net_weight_only_ && above_water) restore_nominal_estimator_model();
-        if (!pending_retained_model_) return;
-        const auto m = *pending_retained_model_;
-        pending_retained_model_.reset();
-        if (m.source_generation != sim_generation_ ||
-            std::chrono::duration<double>(std::chrono::steady_clock::now()-retained_model_received_).count()>3. ||
-            (m.retained_net_weight_only && above_water) ||
-            (estimator_model_retained_ == 1. && estimator_model_epoch_ == m.epoch &&
-             estimator_model_accepted_time_ == m.retained_accepted_time)) return;
-        // Preserve navigation state/covariance, but discard disturbance attributed to the old model.
-        restore_nominal_estimator_model();
-        for (int i=0; i<27; ++i) {
-            estimator_nominal_parameters_(i) = m.retained_parameters[i];
-            estimator_model_readback_[i] = m.retained_parameters[i];
-        }
-        estimator_model_retained_ = 1.;
-        estimator_model_epoch_ = m.epoch;
-        estimator_model_accepted_time_ = m.retained_accepted_time;
-        estimator_model_net_weight_only_ = m.retained_net_weight_only;
     }
 
     void SimVehicleSystemMultiInterfaceHardware::seed_vehicle_estimator_from_state(
@@ -347,7 +288,6 @@ namespace ros2_control_blue_reach_5
     {
         sim_step_ = 0.0;
         sim_generation_ += 1.0;
-        identification_sample_.reset();
         sensor_elapsed_ = 0.0;
         sensor_next_sample_.fill(0.0);
         sensor_sample_time_.fill(0.0);
@@ -552,15 +492,8 @@ namespace ros2_control_blue_reach_5
                 "Unknown state_estimator: %s", estimator.c_str());
             return hardware_interface::CallbackReturn::ERROR;
         }
-        calibrated_estimator_parameters_.clear();
         use_disturbance_ekf_ = estimator == "disturbance_ekf";
-        if(use_disturbance_ekf_) {
-            try { calibrated_estimator_parameters_=uvms::calibration::vehicle(get_hardware_info().hardware_parameters); }
-            catch(const std::exception &error) {
-                RCLCPP_ERROR(rclcpp::get_logger("VehicleCalibration"),"%s",error.what());
-                return hardware_interface::CallbackReturn::ERROR;
-            }
-        }
+
 
         utils_service.uv_Exkalman_update = utils_service.load_casadi_fun("disturbance_ekf_update", "libdisturbanceEKF_next.so");
         estimator_predict_ = utils_service.load_casadi_fun("disturbance_ekf_predict", "libdisturbanceEKF_next.so");
@@ -626,10 +559,10 @@ namespace ros2_control_blue_reach_5
             use_pwm_str == "true" || use_pwm_str == "True" || use_pwm_str == "1";
         const auto default_dynamics = default_vehicle_dynamics();
         vehicle_parameters_new = to_dm_vector(pack_vehicle_dynamics(default_dynamics));
-        estimator_nominal_parameters_ = casadi::DM(calibrated_estimator_parameters_.empty() ?
-            pack_vehicle_dynamics(default_dynamics) : calibrated_estimator_parameters_);
-        const auto estimator_model = calibrated_estimator_parameters_.empty() ?
-            pack_vehicle_dynamics(default_dynamics) : calibrated_estimator_parameters_;
+        estimator_nominal_parameters_ = casadi::DM(shared_estimator_parameters_.empty() ?
+            pack_vehicle_dynamics(default_dynamics) : shared_estimator_parameters_);
+        const auto estimator_model = shared_estimator_parameters_.empty() ?
+            pack_vehicle_dynamics(default_dynamics) : shared_estimator_parameters_;
         std::copy(estimator_model.begin(), estimator_model.end(), estimator_model_readback_.begin());
         thrust_configuration_matrix_ = default_dynamics.thrust_configuration_matrix;
 
@@ -742,11 +675,11 @@ namespace ros2_control_blue_reach_5
         for (const hardware_interface::ComponentInfo &gpio : get_hardware_info().gpios)
         {
             // Includes simulation step metadata and disturbance estimator diagnostics.
-            if (gpio.state_interfaces.size() != 268)
+            if (gpio.state_interfaces.size() != 244)
             {
                 RCLCPP_FATAL(
                     rclcpp::get_logger("SimVehicleSystemMultiInterfaceHardware"),
-                    "GPIO '%s'has %zu state interfaces. 268 expected.", gpio.name.c_str(),
+                    "GPIO '%s'has %zu state interfaces. 244 expected.", gpio.name.c_str(),
                     gpio.state_interfaces.size());
                 return hardware_interface::CallbackReturn::ERROR;
             }
@@ -776,9 +709,7 @@ namespace ros2_control_blue_reach_5
             node_topics_interface_ = std::make_shared<rclcpp::Node>(system_name + "_topics_interface");
             configure_estimator_noise();
             active_model_endpoint_.start(node_topics_interface_,hw_vehicle_struct.robot_prefix,false,false);
-            retained_model_subscription_ = node_topics_interface_->create_subscription<Identification>(
-                "/vehicle_identification/" + hw_vehicle_struct.robot_prefix + "IOs/candidate", 10,
-                [this](Identification::ConstSharedPtr m) { receive_retained_model(*m); });
+
 
             // Opt-in simulation evaluation telemetry. Never changes estimator inputs or outputs.
             if (std::getenv("UVMS_EKF_EVALUATION_TRACE")) {
@@ -1008,7 +939,6 @@ namespace ros2_control_blue_reach_5
                 std::lock_guard<std::mutex> lock(simulation_state_mutex_);
                 use_coupled_dynamics_ = request->use_coupled_dynamics;
                 vehicle_parameters_new = std::move(parameters);
-                identification_sample_.reset();
                 thrust_configuration_matrix_ = request->vehicle.thrust_configuration_matrix;
                 response->success = true;
                 response->message = "updated simulated vehicle dynamics parameters";
@@ -1139,9 +1069,6 @@ namespace ros2_control_blue_reach_5
         state_interfaces.emplace_back(hardware_interface::StateInterface(
             get_hardware_info().gpios[0].name, "sim_generation", &sim_generation_));
         state_interfaces.emplace_back(get_hardware_info().gpios[0].name, "dynamics_time", &sensor_elapsed_);
-        state_interfaces.emplace_back(get_hardware_info().gpios[0].name, "estimator_model_retained", &estimator_model_retained_);
-        state_interfaces.emplace_back(get_hardware_info().gpios[0].name, "estimator_model_epoch", &estimator_model_epoch_);
-        state_interfaces.emplace_back(get_hardware_info().gpios[0].name, "estimator_model_accepted_time", &estimator_model_accepted_time_);
         // 28-29: Simulation time and period
         state_interfaces.emplace_back(hardware_interface::StateInterface(
             get_hardware_info().gpios[0].name, get_hardware_info().gpios[0].state_interfaces[28].name, &hw_vehicle_struct.sim_time));
@@ -1293,22 +1220,6 @@ namespace ros2_control_blue_reach_5
         for (std::size_t i=0; i<6; ++i)
             state_interfaces.emplace_back(get_hardware_info().gpios[0].name,
                 "sensor_new." + std::to_string(7+i), &raw_imu_new_[i]);
-        auto identification_interface = [&](const std::string &name,double &value) {
-            state_interfaces.emplace_back(get_hardware_info().gpios[0].name,
-                "identification."+name,&value);
-        };
-        identification_interface("valid",identification_sample_.valid);
-        identification_interface("generation",identification_sample_.generation);
-        identification_interface("step",identification_sample_.step);
-        identification_interface("time",identification_sample_.time);
-        identification_interface("period",identification_sample_.period);
-        identification_interface("depth",identification_sample_.depth);
-        for(int i=0;i<3;++i)
-            identification_interface("attitude."+std::to_string(i),identification_sample_.attitude[i]);
-        for(int i=0;i<6;++i) {
-            identification_interface("velocity."+std::to_string(i),identification_sample_.velocity[i]);
-            identification_interface("wrench."+std::to_string(i),identification_sample_.wrench[i]);
-        }
         const std::array<std::string, 6> wrench_axes = {
             "force.x", "force.y", "force.z", "torque.x", "torque.y", "torque.z"};
         for (std::size_t i = 0; i < estimator_model_readback_.size(); ++i)
@@ -1681,7 +1592,6 @@ namespace ros2_control_blue_reach_5
             return hardware_interface::return_type::ERROR;
         }
         if (use_disturbance_ekf_) {
-            apply_retained_model();
             noise_adaptation_.before_prediction(Q_, true);
         }
         const auto raw_measurement = casadi::DM(std::vector<double>(raw_imu_measurement_.begin(),raw_imu_measurement_.end()));
@@ -1750,8 +1660,7 @@ namespace ros2_control_blue_reach_5
         if (evaluation_trace_pub_ && use_disturbance_ekf_) {
             std_msgs::msg::Float64MultiArray trace;
             trace.data = {node_topics_interface_->now().seconds(), hw_vehicle_struct.sim_time,
-                          sim_generation_, sim_step_, completed_dt, evaluation_reset_sequence_,
-                          estimator_model_retained_, estimator_model_epoch_, estimator_model_accepted_time_};
+                          sim_generation_, sim_step_, completed_dt, evaluation_reset_sequence_};
             auto append = [&](const casadi::DM &value) {
                 // Dense, column-major, including structural zeros in covariances.
                 for (casadi_int j=0; j<value.size2(); ++j)
@@ -2069,28 +1978,6 @@ namespace ros2_control_blue_reach_5
         hw_vehicle_struct.current_state_.Ty = hw_vehicle_struct.command_state_.Ty;
         hw_vehicle_struct.current_state_.Tz = hw_vehicle_struct.command_state_.Tz;
 
-        // Accumulate the applied input at physics rate, before ROS transport.
-        // Only measured sensor channels enter the observation packet.
-        const std::array<double,6> identification_wrench={
-            hw_vehicle_struct.current_state_.Fx, hw_vehicle_struct.current_state_.Fy,
-            hw_vehicle_struct.current_state_.Fz, hw_vehicle_struct.current_state_.Tx,
-            hw_vehicle_struct.current_state_.Ty, hw_vehicle_struct.current_state_.Tz};
-        std::array<double,6> identification_current{};
-        for(int i=0;i<6;++i) identification_current[i]=double(vehicle_parameters_new.at(27+i).scalar());
-        const bool identification_supported=uvms::identification::simulation_qualified(
-            use_coupled_dynamics_,hw_vehicle_struct.use_pwm,vehicle_next_states[2],
-            identification_current,wrench_copy);
-        if(identification_sample_.advance(delta_seconds,identification_wrench,identification_supported) &&
-           std::all_of(sensor_new_.begin(),sensor_new_.end(),[](double fresh){return fresh==1.;})) {
-            const Eigen::Vector3d omega(raw_imu_measurement_[0],raw_imu_measurement_[1],raw_imu_measurement_[2]);
-            const Eigen::Vector3d velocity = Eigen::Vector3d(measurement[4],measurement[5],measurement[6]) -
-                sensor_mounts_.dvl_lever_velocity(omega);
-            identification_sample_.observe(measurement[0] - sensor_mounts_.pressure_depth_offset(
-                Eigen::Vector3d(measurement[1],measurement[2],measurement[3])),
-                {measurement[1],measurement[2],measurement[3]},
-                {velocity[0],velocity[1],velocity[2],omega[0],omega[1],omega[2]});
-        }
-
         hw_vehicle_struct.sim_time = time_seconds;
         hw_vehicle_struct.sim_period = delta_seconds;
 
@@ -2223,9 +2110,9 @@ namespace ros2_control_blue_reach_5
     void SimVehicleSystemMultiInterfaceHardware::apply_active_model(const msg::ActiveModel &model)
     {
         const bool next_ekf=model.state_estimator=="disturbance_ekf";
-        calibrated_estimator_parameters_.assign(model.vehicle_parameters.begin(),model.vehicle_parameters.end());
-        estimator_nominal_parameters_=casadi::DM(calibrated_estimator_parameters_);
-        std::copy(calibrated_estimator_parameters_.begin(),calibrated_estimator_parameters_.end(),estimator_model_readback_.begin());
+        shared_estimator_parameters_.assign(model.vehicle_parameters.begin(),model.vehicle_parameters.end());
+        estimator_nominal_parameters_=casadi::DM(shared_estimator_parameters_);
+        std::copy(shared_estimator_parameters_.begin(),shared_estimator_parameters_.end(),estimator_model_readback_.begin());
         handover_vehicle_model(use_disturbance_ekf_,next_ekf,x_est_,P_est_);
         use_disturbance_ekf_=next_ekf;
         Q_=next_ekf?ekf_process_covariance_:kinematic_vehicle_process_covariance();
@@ -2233,7 +2120,6 @@ namespace ros2_control_blue_reach_5
         noise_adaptation_.reset(use_disturbance_ekf_ ? Q_ : ekf_process_covariance_);
         estimated_disturbance_.fill(0.);estimator_valid_=0.;
         disturbance_metadata_.reset();
-        pending_retained_model_.reset();
     }
 } // namespace ros2_control_blue_reach_5
 

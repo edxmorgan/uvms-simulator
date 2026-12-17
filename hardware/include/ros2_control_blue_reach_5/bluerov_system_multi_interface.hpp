@@ -22,7 +22,6 @@
 #include <atomic>
 #include <chrono>
 #include "ros2_control_blue_reach_5/disturbance_state_metadata.hpp"
-#include "ros2_control_blue_reach_5/identification_sample.hpp"
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -287,7 +286,6 @@ namespace ros2_control_blue_reach_5
         casadi::DM last_wrapped_yaw;
         casadi::DM unwrap_yaw_rt;
         bool first_imu_read = true;
-        uvms::identification::HardwareSample identification_sample_;
         VehicleDisturbanceNoiseBinding noise_adaptation_;
         casadi::Function estimator_covariance_predict_;
         casadi::Function estimator_predict_;
@@ -296,7 +294,7 @@ namespace ros2_control_blue_reach_5
         bool navigation_reinitialization_required_ = false;
         casadi::Function kinematic_update_, kinematic_gyro_correct_;
         casadi::Function estimator_correct_;
-        std::vector<double> calibrated_estimator_parameters_;
+        std::vector<double> shared_estimator_parameters_;
         casadi::DM estimator_nominal_parameters_;
         std::array<double, 33> estimator_model_readback_{};
         casadi::DM estimator_applied_input_ = casadi::DM::zeros(6, 1);
@@ -308,7 +306,6 @@ namespace ros2_control_blue_reach_5
         std::chrono::steady_clock::time_point imu_received_{}, pressure_received_{}, dvl_received_{};
         std::array<double,3> dvl_valid_velocity_{};
         blue::dynamics::Covariance dvl_valid_covariance_{};
-        std::array<std::chrono::steady_clock::time_point, 3> identification_received_{};
         std::atomic<uint64_t> imu_callback_count_{0}, imu_accepted_count_{0};
         std::atomic<uint64_t> imu_frame_rejections_{0}, imu_stamp_rejections_{0}, imu_orientation_rejections_{0};
         int64_t last_imu_stamp_ = -1;

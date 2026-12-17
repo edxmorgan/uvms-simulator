@@ -44,6 +44,7 @@ Source code
 
    services_and_interfaces
    developer_guide
+   arm_ekf
    rl_training
    license
 

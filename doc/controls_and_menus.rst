@@ -167,9 +167,10 @@ unsolved heading-constrained request is rejected; heading is not silently relaxe
 
 Travel facing is planned separately from endpoint alignment. The default
 ``vehicle_path_yaw_mode=path_heading`` turns the vehicle toward horizontal travel
-before translating, then reaches the requested final attitude. Joint-space
-vehicle planning and WholeBodyRRTConnect share this policy and its angular
-limits. Horizontal travel within the configured task IK position tolerance
+before translating on a vehicle-only path, then reaches the requested final
+attitude. WholeBodyRRTConnect uses travel heading as a preference when ranking
+collision-checked coordinated vehicle and arm paths. Horizontal travel within
+the configured task IK position tolerance
 retains departure attitude instead of deriving a bearing from tiny corrections.
 A turn in place may therefore precede translation or follow arrival.
 The green reference arrow starts at the issued reference position and points
@@ -197,11 +198,6 @@ failure messages carry the same request ID. Arrays label their frames and
 quaternion order; arm slots are e/d/c/b and angles are radians. These are solver
 and reference diagnostics, not evidence that the physical robot reached the goal.
 Share the records with one request ID when investigating unexpected behavior.
-
-Obstacle editing belongs to the separate source-owned obstacle menu, not the
-selected robot menu. Frontends supply pose, dimensions and geometry through
-``/dynamic_obstacle_sim_node/edit_dynamic_obstacles``. No active vehicle path is
-required. Obstacle behavior and dynamic replanning are separate selections.
 
 Feedback Control and Replay
 ---------------------------
@@ -373,21 +369,3 @@ solid-volume behavior. Assets must exist on each machine performing queries.
 Text overlays are off by default; enable their displays in RViz. Effort arrows
 show vehicle commands and arm actuator effort. Disturbance indicators show valid
 estimates; locked/limit-constrained arm joints require checking their status.
-
-Model calibration
------------------
-
-Select **Model Calibration -> Vehicle / Arm / Gripper -> Start task calibration**.
-The existing replay controller follows smooth operating-task references using PID,
-with its normal gravity/model feedforward, gains and actuator limits preserved. Select
-PID first. Calibration uses the kinematic Kalman filter for control feedback and
-raw observations for identification; disturbance EKF is not used.
-
-**Progress and results** shows fitted parameters, units, excitation rank,
-independent prediction error and saved report paths. **Cancel calibration** stops
-the task. A completed task can still be unvalidated; only a passing saved report
-can be applied to the shared active model. Select **Apply validated models** to
-update every controller and native observer from that one source. **Use calibrated
-EKF** enables the qualified model without restarting; **Use kinematic Kalman**
-prepares for another calibration. The panel shows active versus fitted values,
-model version and update errors. See :doc:`services_and_interfaces` for setup.

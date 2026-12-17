@@ -6,11 +6,21 @@
 #include <thread>
 using namespace ros2_control_blue_reach_5;
 namespace {
-msg::ActiveModel model(uint64_t revision=1) {
-  msg::ActiveModel m;m.robot_prefix="robot_1_";m.revision=revision;m.sha256=std::string(64,'a');m.state_estimator="kinematic_kalman";
-  const auto v=default_nominal_vehicle_parameters();std::copy(v.begin(),v.end(),m.vehicle_parameters.begin());
-  auto a=casadi::DM::vertcat(pack_manipulator_dynamics(default_manipulator_dynamics()));
-  for(int i=0;i<81;++i)m.arm_parameters[i]=double(a(i));m.gripper_parameters={300.,400.,0.};return m;
+msg::ActiveModel model(uint64_t revision = 1) {
+  msg::ActiveModel message;
+  message.robot_prefix = "robot_1_";
+  message.revision = revision;
+  message.sha256 = std::string(64, 'a');
+  message.state_estimator = "kinematic_kalman";
+
+  const auto vehicle_parameters = default_nominal_vehicle_parameters();
+  std::copy(vehicle_parameters.begin(), vehicle_parameters.end(), message.vehicle_parameters.begin());
+  const auto arm_parameters = casadi::DM::vertcat(pack_manipulator_dynamics(default_manipulator_dynamics()));
+  for (std::size_t i = 0; i < message.arm_parameters.size(); ++i) {
+    message.arm_parameters[i] = static_cast<double>(arm_parameters(i));
+  }
+  message.gripper_parameters = {300., 400., 0.};
+  return message;
 }
 }
 TEST(ActiveModel, CommitAcknowledgesAppliedBoundaryRatherThanReceipt) {
@@ -28,11 +38,13 @@ TEST(ActiveModel, CommitAcknowledgesAppliedBoundaryRatherThanReceipt) {
   const auto result=future.get();EXPECT_TRUE(applied);EXPECT_TRUE(result.success)<<result.message;EXPECT_EQ(result.model,request.model);
   srv::SetActiveModel::Response duplicate;endpoint.handle(request,duplicate);EXPECT_TRUE(duplicate.success);
 }
-TEST(ActiveModel, InvalidUnvalidatedAndUnpreparedModelsCannotCommit) {
+TEST(ActiveModel, InvalidUnsupportedAndUnpreparedModelsCannotCommit) {
   ActiveModelEndpoint endpoint;endpoint.identity("robot_1_",false,false);
   srv::SetActiveModel::Request r;r.operation="prepare";r.model=model();r.model.vehicle_parameters[0]=-1;
   srv::SetActiveModel::Response out;endpoint.handle(r,out);EXPECT_FALSE(out.success);
-  r.model=model();r.model.state_estimator="disturbance_ekf";endpoint.handle(r,out);EXPECT_FALSE(out.success);
+  r.model=model();r.model.state_estimator="disturbance_ekf";endpoint.handle(r,out);EXPECT_TRUE(out.success);
+  ActiveModelEndpoint hardware_endpoint;hardware_endpoint.identity("robot_1_",false,true,false);
+  r.model.vehicle_hardware=true;hardware_endpoint.handle(r,out);EXPECT_FALSE(out.success);
   r.model=model();r.operation="commit";endpoint.handle(r,out);EXPECT_FALSE(out.success);
   r.operation="prepare";r.model.robot_prefix="other_";endpoint.handle(r,out);EXPECT_FALSE(out.success);
   r.model=model();r.model.arm_parameters[0]=-1;endpoint.handle(r,out);EXPECT_FALSE(out.success);

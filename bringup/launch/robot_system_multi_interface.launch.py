@@ -46,7 +46,7 @@ class Node(ROSNode):
         super().__init__(executable=executable, exec_name=executable, **kwargs)
 from bringup.environment_scene import resolve_environment_scene
 from bringup.utils.controller_config import modify_controller_config, controller_spawner_nodes
-from ament_index_python.packages import PackageNotFoundError, get_package_prefix, get_package_share_directory
+from ament_index_python.packages import PackageNotFoundError
 
 # Create a logger for the launch file
 logger = launch.logging.get_logger('robot_system_multi_interface_launch')
@@ -66,7 +66,7 @@ def _plotjuggler_command(buffer_size: str) -> list[str]:
     executable_v4 = shutil.which("plotjuggler4")
     if executable_v4:
         # PJ4 no longer accepts --buffer_size. Its streaming buffer is saved
-        # in the application/layout (the identification layout uses 300 s).
+        # in the application or layout.
         logger.info("Launching PlotJuggler 4; set the streaming buffer in its Sources panel or layout")
         return [executable_v4]
     executable = shutil.which("plotjuggler")
@@ -181,23 +181,11 @@ def generate_launch_description():
         choices=["kinematic_kalman", "disturbance_ekf"],
         description="State estimator for all vehicle and arm hardware and simulation components; disturbance EKF is opt-in."))
     declared_arguments.append(DeclareLaunchArgument(
-        "calibration_hardware_qualified", default_value="false", choices=["true", "false"],
-        description="Enable operator-prepared hardware excitation: calibrated actuators, fixed-base arm or submerged vehicle with DVL."))
-    declared_arguments.append(DeclareLaunchArgument(
-        "calibration_reports", default_value="[]",
-        description="Optional JSON list of legacy calibration reports to import; active models are saved and applied through the calibration menu."))
-    declared_arguments.append(DeclareLaunchArgument(
         "sim_vehicle_sensor_config", default_value="",
         description="Optional ROS parameter YAML for simulated vehicle sensor noise; empty uses the example noise profile."))
     declared_arguments.append(DeclareLaunchArgument(
         "sim_control_rate", default_value="",
         description="Simulation-only control/physics rate override in Hz (1..500); blank preserves controller YAML."))
-    declared_arguments.append(DeclareLaunchArgument(
-        "vehicle_identifier_config", default_value="",
-        description="Native identifier ROS YAML, or 'off'. Blank selects the simulation or hardware file in interactive mode."))
-    declared_arguments.append(DeclareLaunchArgument(
-        "arm_identifier_config", default_value="",
-        description="Arm identification YAML, or 'off'. Blank enables simulation identification and validated EKF model updates in interactive mode."))
     declared_arguments.append(DeclareLaunchArgument(
         "arm_joint_locks", default_value="true", choices=["true", "false"],
         description="Enable artificial joint locks on simulated arms; false for unlocked disturbance tests."))
@@ -581,6 +569,8 @@ def launch_setup(context, *args, **kwargs):
     valid_tasks = {'interactive', 'manual', 'joint', 'direct_thrusters'}
     use_manipulator_hardware_bool = IfCondition(use_manipulator_hardware).evaluate(context)
     use_vehicle_hardware_bool = IfCondition(use_vehicle_hardware).evaluate(context)
+    if use_vehicle_hardware_bool and state_estimator == "disturbance_ekf":
+        raise RuntimeError("Physical vehicle feedback requires state_estimator:=kinematic_kalman")
     serial_port = _resolve_serial_port(serial_port, use_manipulator_hardware_bool)
 
     if task not in valid_tasks:
@@ -664,16 +654,6 @@ def launch_setup(context, *args, **kwargs):
         ]
     ).perform(context)
 
-    from bringup.model_store import launch_models
-    baseline_model_path = os.path.join(get_package_share_directory("simlab"), "dynamics_profiles", "dory_alpha.json")
-    with open(baseline_model_path) as model_stream:
-        baseline_model = json.load(model_stream)
-    requested_state_estimator = state_estimator
-    robot_description_content, state_estimator, initial_active_models = launch_models(
-        robot_description_content, requested_state_estimator,
-        LaunchConfiguration("calibration_reports").perform(context), baseline_model)
-    if state_estimator != requested_state_estimator:
-        logger.warning("EKF requested without a complete validated active model; starting kinematic Kalman. Calibrate and Apply validated models from the menu before enabling EKF.")
     robot_description_parameter = ParameterValue(robot_description_content, value_type=str)
     robot_description = {"robot_description": robot_description_parameter}
     robot_controllers_read = PathJoinSubstitution(
@@ -1035,10 +1015,7 @@ def launch_setup(context, *args, **kwargs):
         'no_efforts': 11,
         "use_vehicle_hardware": use_vehicle_hardware_bool,
         "state_estimator": state_estimator,
-        "initial_active_models": ParameterValue(json.dumps(initial_active_models), value_type=str),
-        "requested_state_estimator": requested_state_estimator,
         "arm_joint_locks": _parse_bool_arg("arm_joint_locks", LaunchConfiguration("arm_joint_locks").perform(context)),
-        "calibration_hardware_qualified": _parse_bool_arg("calibration_hardware_qualified", LaunchConfiguration("calibration_hardware_qualified").perform(context)),
         "camera_source": resolved_camera_source,
         "interactive_fcl_update_rate": float(interactive_fcl_update_rate),
         "world_frame": world_frame,
@@ -1343,51 +1320,6 @@ def launch_setup(context, *args, **kwargs):
 
     if planner_action_server_node is not None:
         simulator_actions.append(planner_action_server_node)
-
-    identifier_config = LaunchConfiguration("vehicle_identifier_config").perform(context).strip()
-    if not identifier_config and task == "interactive":
-        identifier_config = os.path.join(get_package_share_directory("ros2_control_blue_reach_5"),
-            "config", "vehicle_identification_hardware.yaml" if use_vehicle_hardware_bool
-            else "vehicle_identification_constraints.yaml")
-    if identifier_config.lower() == "off":
-        identifier_config = ""
-    if identifier_config:
-        executable = os.path.join(get_package_prefix("ros2_control_blue_reach_5"),
-                                  "lib", "ros2_control_blue_reach_5", "vehicle_identification_node")
-        if not os.path.isfile(identifier_config):
-            raise RuntimeError("vehicle_identifier_config must name an existing ROS parameter YAML")
-        if not os.path.isfile(executable):
-            logger.warning("Optional native identifier is not built; continuing without identification")
-        else:
-            for prefix in robot_prefixes:
-                simulator_actions.append(Node(
-                    package="ros2_control_blue_reach_5", executable="vehicle_identification_node",
-                    name=prefix+"vehicle_identification", output="screen",
-                    parameters=[identifier_config, {"joint": prefix+"IOs",
-                        "hardware_measurements": use_vehicle_hardware_bool, "state_estimator": state_estimator}]))
-
-
-    arm_identifier_config = LaunchConfiguration("arm_identifier_config").perform(context).strip()
-    if not arm_identifier_config and task == "interactive":
-        arm_identifier_config = os.path.join(get_package_share_directory("ros2_control_blue_reach_5"),
-                                            "config", "arm_identification.yaml")
-    if arm_identifier_config and arm_identifier_config.lower() != "off":
-        if not os.path.isfile(arm_identifier_config):
-            raise RuntimeError("arm_identifier_config must name an existing ROS parameter YAML")
-        executable = os.path.join(get_package_prefix("ros2_control_blue_reach_5"),
-                                  "lib", "ros2_control_blue_reach_5", "arm_identification_node")
-        if not os.path.isfile(executable):
-            logger.warning("Optional arm identifier is not built; continuing without arm identification")
-        else:
-            for prefix in robot_prefixes:
-                simulator_actions.append(Node(package="ros2_control_blue_reach_5",
-                    executable="arm_identification_node", name=prefix+"arm_identification",
-                    output="screen", parameters=[arm_identifier_config, {"joint": prefix+"_arm_IOs",
-                        "hardware_measurements": use_manipulator_hardware_bool and prefix == "robot_real_",
-                        "state_estimator": state_estimator}]))
-
-    # if is_hardware_uvms:
-    #     simulator_actions.append(clp_after_switch)
 
     # Injection is independent of control mode and is never started for hardware.
     if not use_vehicle_hardware_bool and not use_manipulator_hardware_bool:

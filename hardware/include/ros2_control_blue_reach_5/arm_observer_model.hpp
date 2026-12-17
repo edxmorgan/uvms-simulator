@@ -1,8 +1,11 @@
 #pragma once
-#include "ros2_control_blue_reach_5/arm_identifier.hpp"
+#include <cmath>
+#include <stdexcept>
+#include <vector>
+#include <Eigen/Eigenvalues>
 #include <unsupported/Eigen/MatrixFunctions>
 
-namespace uvms::arm_identification {
+namespace uvms::arm_model {
 inline bool physical(const std::vector<double> &parameters, bool gripper) {
   if (parameters.size() != size_t(gripper ? 3 : 48))
     return false;
@@ -29,20 +32,6 @@ inline bool physical(const std::vector<double> &parameters, bool gripper) {
       return false;
   }
   return true;
-}
-inline bool invertible(const std::vector<double> &p, Sample s) {
-  if (!physical(p, false))
-    return false;
-  s.velocity.fill(0);
-  const auto zero = regressor(s, Eigen::Vector4d::Zero());
-  const Eigen::Map<const Eigen::VectorXd> theta(p.data(), 48);
-  Eigen::Matrix4d mass;
-  for (int j = 0; j < 4; ++j)
-    mass.col(j) = (regressor(s, Eigen::Vector4d::Unit(j)) - zero) * theta;
-  Eigen::SelfAdjointEigenSolver<Eigen::Matrix4d> eig((mass + mass.transpose()) *
-                                                     .5);
-  return mass.allFinite() && (mass - mass.transpose()).norm() < 1e-6 &&
-         eig.info() == Eigen::Success && eig.eigenvalues().minCoeff() > 1e-7;
 }
 // Dynamics-based gripper filter, with an unmeasured external effort state.
 // The previous kinematic filter has no model parameters to update.
@@ -103,4 +92,4 @@ struct GripperObserver {
     return (input + x[2] - model[1] * x[1] - model[2] * x[0]) / model[0];
   }
 };
-} // namespace uvms::arm_identification
+} // namespace uvms::arm_model

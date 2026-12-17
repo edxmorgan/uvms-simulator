@@ -99,37 +99,20 @@ Set it to ``1`` or ``-1`` to match the diagram.
 State estimator selection
 -------------------------
 
-One launch option selects estimation for every vehicle and arm component,
-including physical hardware and every simulated robot:
-``state_estimator:=kinematic_kalman`` (the default) or
-``state_estimator:=disturbance_ekf`` (uses the validated shared active model;
-never used during calibration). In simulation, a missing validated active model
-starts kinematic Kalman until calibration and menu Apply are complete. Model
-versions can be applied and the simulated estimator switched through the menu;
-manual report-path launch arguments are not required.
-The disturbance mode is unsupported when ``use_manipulator_hardware:=true``:
-startup rejects that combination because native manipulator disturbance feedback
-has not been validated. Use the default kinematic mode for any physical arm.
+The shared launch option defaults to ``state_estimator:=kinematic_kalman``.
+Fully simulated launches can opt in to ``state_estimator:=disturbance_ekf``,
+which uses the shared nominal model. Use kinematic Kalman with physical
+hardware.
 The obsolete ``vehicle_state_estimator`` option is rejected; it is not an alias.
 
 The default vehicle estimator restores the constant-acceleration filter from
 ``931eebb`` and ``9295269``:
 18 states for pose, body velocity and body acceleration, with the original
-initial covariance and discrete process/measurement noise. Missing or repeated
-measurements are excluded from correction, including invalid dry DVL readings.
-Current sensor-frame and mount-offset conversions remain in effect.
-
-Vehicle tracking distinguishes the latest DVL ping from the last accepted
-velocity observation. Invalid pings are not measurements of zero velocity and
-cannot overwrite a pending valid velocity/covariance or refresh its receipt
-clock. Each accepted observation is fused once. Navigation may predict through
-a brief rejected ping within the existing ``dvl_timeout_s`` budget (0.5 seconds
-by default). If no valid observation has been received, or its age exceeds that
-budget, vehicle tracking is stopped and requires a new explicit execution action
-after feedback recovers. IMU, pressure and numerical-estimator validity remain
-independent requirements. Disturbance and identification qualification additionally
-require the latest full sensor set; bounded navigation prediction does not qualify
-a disturbance estimate. Navigation fault messages name the unavailable inputs.
+initial covariance and discrete process/measurement noise. The physical vehicle
+uses the latest stored DVL velocity in this mode. DVL validity and age are
+reported as diagnostics. IMU, pressure, and estimator health still determine
+whether vehicle navigation feedback is usable. Current sensor-frame and
+mount-offset conversions remain in effect.
 
 The default arm estimator uses the per-joint kinematic Kalman filters. The
 default mode does not produce disturbance estimates; acceleration states are
@@ -147,51 +130,6 @@ conversion and independent validation with known loads before it can be enabled.
 
 Architecture & HIL Presentation
 -------------------------------
-
-Arm augmented disturbance EKF (shadow commissioning)
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-The Reach hardware driver now runs the same generated 12-state coupled arm
-disturbance EKF as simulation (e, d, c, b; the gripper is excluded). It exports
-the same 112 arm GPIO fields, including disturbance means, variances, validity,
-and nominal model parameters. The nominal model is shared in
-``nominal_arm_parameters.hpp``; existing controller-facing state filters and
-actuator commands are unchanged during commissioning.
-
-This is **estimation-only**, not validated physical disturbance compensation.
-``estimator_disturbance_observable.*`` remains zero on hardware to prevent the
-DR controller from admitting this posterior. In the demo layout the zero status
-therefore also means "hardware shadow mode", not necessarily physical contact.
-Use ``estimator_valid`` to decide whether a displayed estimate is current.
-No simulator injection or contact-truth topic is used by this hardware observer.
-
-The observer uses measured motor current converted by the existing calibrated
-current-to-torque map, never commanded effort. Each position/velocity/current
-field of all four joints must advance before an update. Receive-time skew is
-limited to 50 ms, age to 150 ms, and prediction intervals to 100 ms. These are
-host receive timestamps, not synchronized device acquisition timestamps.
-The interval input is the endpoint average of measured torque. A dropout or
-invalid numerical result invalidates and re-seeds the observer. Repeated reads
-of the same serial feedback do not reduce its covariance.
-
-Within 0.01 rad of an existing Xacro joint bound, the estimate is marked invalid:
-the real mechanical stop reaction is unknown. No new joint limits are defined.
-After release the filter re-seeds. An interior stall, gearbox friction or an
-external constraint cannot be uniquely identified as external load from these
-signals alone. The nominal gravity assumes the current fixed model orientation;
-base motion, payload and calibration mismatch can appear in the disturbance.
-
-Commissioning procedure:
-
-1. Rebuild and restart the hardware launch; verify the startup SHADOW warning.
-2. Subscribe PlotJuggler to ``/dynamic_joint_states`` and regenerate bindings for
-   that launch. Simulator injection curves are not measured hardware truth.
-3. With the arm supported and clear of stops, verify position/current signs,
-   units, sample timing, and ``estimator_valid`` before interpreting torque.
-4. Record unloaded and independently measured known-load trials in both signs.
-   Calibrate the current map, nominal friction/payload and measurement noise.
-5. Keep compensation disabled until physical tests establish accuracy and safe
-   controller admission. Software tests do not establish hardware readiness.
 
 For a detailed walkthrough of the hardware architecture and HIL test setup,
 consult the slide deck:
@@ -223,7 +161,7 @@ For the four physical arm joints, ``effort`` is the estimated motor torque
 joint torque. This estimate includes nonzero motor effort at rest; it does not
 subtract the configured static-friction current. Friction and external load are
 not measured by the current sensor and cannot be inferred as a deadband.
-Identification and the shadow observer receive this same motor-effort estimate.
+The shadow observer receives this same motor-effort estimate.
 Its accuracy still depends on torque/current calibration; it is not a torque
 sensor measurement. Mechanical-power estimates using this field inherit that
 limitation and do not represent electrical consumption.

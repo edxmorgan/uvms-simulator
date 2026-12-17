@@ -1,4 +1,3 @@
-#include "ros2_control_blue_reach_5/calibration_admission.hpp"
 #include "ros2_control_blue_reach_5/dynamics_validation.hpp"
 // Copyright (C) 2024 Edward Morgan
 //
@@ -125,10 +124,9 @@ namespace ros2_control_blue_reach_5
         const auto parameters = dense_vector(estimator_nominal_parameters_, 81);
         std::copy(parameters.begin(), parameters.end(), estimator_model_readback_.begin());
 
-        reset_identified_models();
-        if(!calibrated_arm_model_.empty()) {
-            estimator_nominal_parameters_=casadi::DM(calibrated_arm_model_);
-            std::copy(calibrated_arm_model_.begin(),calibrated_arm_model_.end(),estimator_model_readback_.begin());
+        if(!shared_arm_model_.empty()) {
+            estimator_nominal_parameters_=casadi::DM(shared_arm_model_);
+            std::copy(shared_arm_model_.begin(),shared_arm_model_.end(),estimator_model_readback_.begin());
         }
         const std::size_t nj = get_hardware_info().joints.size();
         x_est_list_.resize(nj);
@@ -170,8 +168,8 @@ namespace ros2_control_blue_reach_5
         x_est_list_[index](0) = state.position;
         x_est_list_[index](1) = state.velocity;
         x_est_list_[index](2) = state.acceleration;
-        if(index==4 && !calibrated_gripper_model_.empty()) {
-            const auto &p=calibrated_gripper_model_;
+        if(index==4 && disturbance_estimator_enabled_) {
+            const auto &p=shared_gripper_model_;
             gripper_observer_.handover(Eigen::Vector2d(state.position,state.velocity),
                 Eigen::Matrix2d::Identity()*.001,Eigen::Vector3d(p[0],p[1],p[2]));
         }
@@ -222,7 +220,6 @@ namespace ros2_control_blue_reach_5
         if (disturbance_receiver_) disturbance_receiver_->reset();
         sim_step_ = 0.0;
         sim_generation_ += 1.0;
-        identification_sample_.reset();
         const std::size_t joint_count = hw_joint_struct_.size();
         for (auto &joint : hw_joint_struct_)
         {
@@ -334,8 +331,6 @@ namespace ros2_control_blue_reach_5
             const auto &dynamics = request.manipulator_dynamics;
             use_coupled_dynamics_ = request.use_coupled_dynamics;
             manipulator_parameters_ = pack_manipulator_dynamics(dynamics);
-            identification_sample_.reset();
-            reset_identified_models();
             joint_lock_on_deadband_ = dynamics.joint_lock_on_deadband;
             joint_lock_off_deadband_ = dynamics.joint_lock_off_deadband;
             baumgarte_alpha_ = dynamics.baumgarte_alpha;
@@ -418,7 +413,6 @@ namespace ros2_control_blue_reach_5
         dynamics_service_.reset();
         dynamics_readback_service_.reset();
         disturbance_receiver_.reset();
-        for(auto &subscription:identification_subscriptions_)subscription.reset();
         executor_.reset();
         active_model_endpoint_.stop();
         node_frames_interface_.reset();
@@ -458,32 +452,6 @@ namespace ros2_control_blue_reach_5
         std::string casadi_version = CasadiMeta::version();
         RCLCPP_INFO(rclcpp::get_logger("SimReachSystemMultiInterfaceHardware"), "CasADi computer from manipulator system: %s", casadi_version.c_str());
         if (!select_state_estimator()) return hardware_interface::CallbackReturn::ERROR;
-        calibrated_arm_model_.clear();calibrated_gripper_model_.clear();
-        if(disturbance_estimator_enabled_) {
-            try {
-                const auto &hp=get_hardware_info().hardware_parameters;
-                const auto arm=uvms::calibration::read(hp,"calibrated_arm_parameters",48);
-                calibrated_gripper_model_=uvms::calibration::read(hp,"calibrated_gripper_parameters",3);
-                const auto context=uvms::calibration::read(hp,"calibrated_arm_context",15);
-                if(!uvms::arm_identification::physical(arm,false) ||
-                   !uvms::arm_identification::physical(calibrated_gripper_model_,true))
-                    throw std::invalid_argument("Nonphysical arm or gripper calibration model");
-                auto parameters=casadi::DM::vertcat(pack_manipulator_dynamics(default_manipulator_dynamics()));
-                for(int j=0;j<4;++j) {
-                    parameters(j)=arm[12*j];
-                    for(int k=0;k<3;++k) parameters(4+3*j+k)=arm[12*j+1+k];
-                    for(int k=0;k<6;++k) parameters(16+6*j+k)=arm[12*j+4+k];
-                    parameters(40+j)=std::max(0.,arm[12*j+10]);
-                    parameters(44+j)=std::max(0.,arm[12*j+11]);
-                }
-                for(int j=0;j<3;++j) parameters(56+j)=context[j];
-                for(int j=0;j<12;++j) parameters(63+j)=context[3+j];
-                calibrated_arm_model_=dense_vector(parameters,81);
-            } catch(const std::exception &error) {
-                RCLCPP_ERROR(rclcpp::get_logger("ArmCalibration"),"%s",error.what());
-                return hardware_interface::CallbackReturn::ERROR;
-            }
-        }
         // Plant selection is independent of the state-estimator selection.
         utils_service.manipulator_dynamics = utils_service.load_casadi_fun("arm_plant_next", "libmDisturbanceEKF_next.so");
         utils_service.manipulator_joint_lock_dynamics = utils_service.load_casadi_fun("hard_lock_hysteresis", "libLock_f.so");
@@ -523,8 +491,6 @@ namespace ros2_control_blue_reach_5
         const auto dynamics = default_manipulator_dynamics();
         gravity_ = gravity_magnitude(dynamics.gravity_vector);
         manipulator_parameters_ = pack_manipulator_dynamics(dynamics);
-        identification_sample_.reset();
-        reset_identified_models();
         joint_lock_on_deadband_ = dynamics.joint_lock_on_deadband;
         joint_lock_off_deadband_ = dynamics.joint_lock_off_deadband;
         baumgarte_alpha_ = dynamics.baumgarte_alpha;
@@ -604,11 +570,11 @@ namespace ros2_control_blue_reach_5
         for (const hardware_interface::ComponentInfo &gpio : get_hardware_info().gpios)
         {
             // Existing metadata plus augmented EKF outputs and nominal-model readback.
-            if (gpio.state_interfaces.size() != 199)
+            if (gpio.state_interfaces.size() != 148)
             {
                 RCLCPP_FATAL(
                     rclcpp::get_logger("SimReachSystemMultiInterfaceHardware"),
-                    "GPIO '%s'has %zu state interfaces. 199 expected.", gpio.name.c_str(),
+                    "GPIO '%s'has %zu state interfaces. 148 expected.", gpio.name.c_str(),
                     gpio.state_interfaces.size());
                 return hardware_interface::CallbackReturn::ERROR;
             }
@@ -656,15 +622,6 @@ namespace ros2_control_blue_reach_5
             return hardware_interface::CallbackReturn::ERROR;
         }
         reset_joint_estimators();
-        for(int i=0;i<2;++i) {
-            identification_subscriptions_[i].reset();
-            if (!disturbance_estimator_enabled_) continue;
-            const std::string subsystem=i==0?"arm":"gripper";
-            identification_subscriptions_[i]=node_frames_interface_->create_subscription<ArmIdentification>(
-                "/arm_identification/"+get_hardware_info().gpios[0].name+"/"+subsystem,10,
-                [this](ArmIdentification::ConstSharedPtr m){receive_identified_model(*m);});
-        }
-
         auto reset_state_callback =
             [this](
                 const std::shared_ptr<ros2_control_blue_reach_5::srv::ResetSimUvms::Request> request,
@@ -811,8 +768,6 @@ namespace ros2_control_blue_reach_5
                 std::lock_guard<std::mutex> lock(simulation_state_mutex_);
                 use_coupled_dynamics_ = request->use_coupled_dynamics;
                 manipulator_parameters_ = std::move(parameters);
-            identification_sample_.reset();
-            reset_identified_models();
                 joint_lock_on_deadband_ = dynamics.joint_lock_on_deadband;
                 joint_lock_off_deadband_ = dynamics.joint_lock_off_deadband;
                 baumgarte_alpha_ = dynamics.baumgarte_alpha;
@@ -939,21 +894,6 @@ namespace ros2_control_blue_reach_5
             get_hardware_info().gpios[0].name, "estimator_step", &estimator_step_));
         state_interfaces.emplace_back(hardware_interface::StateInterface(
             get_hardware_info().gpios[0].name, "estimator_valid", &estimator_valid_));
-        auto id_interface = [&](const std::string &name, double &value) {
-            state_interfaces.emplace_back(hardware_interface::StateInterface(
-                get_hardware_info().gpios[0].name, "identification."+name, &value));
-        };
-        id_interface("time", identification_sample_.time);
-        id_interface("supported", identification_sample_.supported);
-        for(int j=0;j<5;++j) {
-            id_interface("position."+std::to_string(j), identification_sample_.position[j]);
-            id_interface("velocity."+std::to_string(j), identification_sample_.velocity[j]);
-            id_interface("impulse."+std::to_string(j), identification_sample_.impulse[j]);
-            id_interface("generation."+std::to_string(j), identification_sample_.generation[j]);
-            id_interface("valid."+std::to_string(j), identification_sample_.valid[j]);
-        }
-        for(int j=0;j<15;++j)
-            id_interface("context."+std::to_string(j), identification_sample_.context[j]);
         const std::array<std::string, 4> axes{"e", "d", "c", "b"};
         for (std::size_t i = 0; i < axes.size(); ++i)
         {
@@ -983,14 +923,6 @@ namespace ros2_control_blue_reach_5
             state_interfaces.emplace_back(hardware_interface::StateInterface(
                 get_hardware_info().gpios[0].name, "estimator_nominal_parameter." + std::to_string(i),
                 &estimator_model_readback_[i]));
-        for(int subsystem=0;subsystem<2;++subsystem) {
-            const std::string group=subsystem==0?"arm":"gripper";
-            for(int j=0;j<3;++j) state_interfaces.emplace_back(hardware_interface::StateInterface(
-                get_hardware_info().gpios[0].name,"estimator_identification."+group+"."+
-                std::array<std::string,3>{"active","epoch","accepted_time"}[j],&identification_ack_[3*subsystem+j]));
-        }
-        for(int j=0;j<3;++j) state_interfaces.emplace_back(hardware_interface::StateInterface(
-            get_hardware_info().gpios[0].name,"estimator_identification.gripper.parameter."+std::to_string(j),&gripper_model_readback_[j]));
         // 0-3: payload
         state_interfaces.emplace_back(hardware_interface::StateInterface(
             get_hardware_info().gpios[0].name, get_hardware_info().gpios[0].state_interfaces[0].name, &payload_mass));
@@ -1125,7 +1057,6 @@ namespace ros2_control_blue_reach_5
             return hardware_interface::return_type::ERROR;
         }
         if (disturbance_estimator_enabled_) {
-            apply_identified_models();
             casadi::DM measurement = casadi::DM::zeros(8, 1);
             for (int i = 0; i < 4; ++i)
             {
@@ -1192,7 +1123,7 @@ namespace ros2_control_blue_reach_5
             y_k(0) = hw_joint_struct_[i].current_state_.position;
             y_k(1) = hw_joint_struct_[i].current_state_.velocity;
 
-            if(disturbance_estimator_enabled_ && i == 4 && identification_ack_[3]==1.) {
+            if(disturbance_estimator_enabled_ && i == 4) {
                 Eigen::Vector2d measurement(double(y_k(0)),double(y_k(1)));
                 Eigen::Matrix2d R=Eigen::Matrix2d::Zero();
                 for(int j=0;j<2;++j)R(j,j)=double(R_list_[i](j,j));
@@ -1431,29 +1362,6 @@ namespace ros2_control_blue_reach_5
             hw_joint_struct_[j].current_state_.position = q;
             hw_joint_struct_[j].current_state_.velocity = qd;
         }
-        // The standalone regressor models fixed-base rigid links and joint friction.
-        // Never treat injected loads, contacts or motor-lock reactions as actuator torque.
-        identification_sample_.supported = !use_coupled_dynamics_ && payload_mass == 0.0;
-        for(int j=48;j<52;++j)
-            if(double(manipulator_parameters_[j]) != 0.0) identification_sample_.supported=0;
-        for(int j=0;j<3;++j) identification_sample_.context[j]=double(manipulator_parameters_[56+j]);
-        for(int j=0;j<12;++j) identification_sample_.context[3+j]=double(manipulator_parameters_[63+j]);
-        std::array<double,5> id_q{}, id_v{}, id_tau{};
-        std::array<bool,5> id_usable{};
-        bool contact=false, external=false;
-        for(int j=0;j<4;++j) {
-            contact=contact || double(estimator_completed_contact_(j))!=0;
-            external=external || injection.joint_torques[j]!=0;
-        }
-        for(int j=0;j<5;++j) {
-            id_q[j]=hw_joint_struct_[j].current_state_.position;
-            id_v[j]=hw_joint_struct_[j].current_state_.velocity;
-            id_tau[j]=double(arm_torques[j]);
-            const auto &lim=hw_joint_struct_[j].limits_;
-            id_usable[j]=j<4 ? (!contact && !external && !is_locked_[j]) :
-                (id_q[j]>lim.position_min+1e-9 && id_q[j]<lim.position_max-1e-9);
-        }
-        identification_sample_.advance(delta_seconds,id_q,id_v,id_tau,id_usable);
         // Publish TFs
         estimator_completed_time_ns_ = node_frames_interface_ ? node_frames_interface_->now().nanoseconds() : -1;
         sim_step_ += 1.0;
@@ -1571,19 +1479,15 @@ namespace ros2_control_blue_reach_5
             }
         }
         for(int j=8;j<12;++j){arm_x_est_(j)=0.;for(int k=0;k<12;++k){arm_P_est_(j,k)=0.;arm_P_est_(k,j)=0.;}arm_P_est_(j,j)=1.;}
-        calibrated_arm_model_.assign(model.arm_parameters.begin(),model.arm_parameters.end());
-        calibrated_gripper_model_.assign(model.gripper_parameters.begin(),model.gripper_parameters.end());
-        estimator_nominal_parameters_=casadi::DM(calibrated_arm_model_);
-        std::copy(calibrated_arm_model_.begin(),calibrated_arm_model_.end(),estimator_model_readback_.begin());
-        std::copy(calibrated_gripper_model_.begin(),calibrated_gripper_model_.end(),gripper_model_readback_.begin());
+        shared_arm_model_.assign(model.arm_parameters.begin(),model.arm_parameters.end());
+        shared_gripper_model_ = model.gripper_parameters;
+        estimator_nominal_parameters_=casadi::DM(shared_arm_model_);
+        std::copy(shared_arm_model_.begin(),shared_arm_model_.end(),estimator_model_readback_.begin());
         Eigen::Matrix2d gripper_covariance;
         for(int i=0;i<2;++i)for(int j=0;j<2;++j)gripper_covariance(i,j)=double(P_est_list_[4](i,j));
         gripper_observer_.handover(Eigen::Vector2d(double(x_est_list_[4](0)),double(x_est_list_[4](1))),
             gripper_covariance,Eigen::Vector3d(model.gripper_parameters.data()));
-        identification_ack_={model.arm_calibrated?1.:0.,double(model.revision),identification_sample_.time,
-                             model.gripper_calibrated?1.:0.,double(model.revision),identification_sample_.time};
         disturbance_estimator_enabled_=next_ekf;
-        pending_identified_models_.fill(std::nullopt);
         estimated_disturbance_.fill(0.);estimator_valid_=0.;disturbance_metadata_.reset();
     }
 } // namespace ros2_control_blue_reach_5

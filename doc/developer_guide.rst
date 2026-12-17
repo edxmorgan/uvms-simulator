@@ -381,9 +381,11 @@ Shared heading and execution ownership
 
 ``motion_planning/heading.py`` owns the travel-heading policy used by joint-space
 vehicle trajectories and WholeBodyRRTConnect. The existing per-robot ROS parameter
-``vehicle_path_yaw_mode`` defaults to ``path_heading``: turn to the horizontal
-travel bearing, translate with that attitude, then turn to the exact endpoint
-attitude. Turns hold position and arm joints. Horizontal displacements no larger
+``vehicle_path_yaw_mode`` defaults to ``path_heading``. A vehicle-only
+reference turns to the horizontal travel bearing, translates at that attitude,
+and turns to the requested endpoint attitude. WholeBodyRRTConnect ranks
+travel heading as a preference alongside coordinated arm motion, timing, and
+collision feasibility. Explicit turns hold position and arm joints. Horizontal displacements no larger
 than the configured ``task_ik_position_tolerance`` have no resolved travel
 bearing; both control spaces retain departure attitude during that transit.
 This also covers vertical-only travel and prevents tiny feedback corrections
@@ -548,10 +550,14 @@ obstacles. On an active plant, Plan & Execute first holds the full measured
 vehicle attitude and arm configuration, then waits for 0.4 s of continuously
 fresh, low-speed feedback (at most 10 s). The speed limits reserve half the
 admission displacement over the one-second planning budget: 0.0025 m/s linear
-speed, 0.005 rad/s angular speed and 0.0025 rad/s per arm joint. The same checks
-apply at capture and admission; displacement limits remain 5 mm, 0.01 rad
+speed, 0.005 rad/s angular speed and 0.0025 rad/s per arm joint. Vehicle speed
+uses a time-weighted average over that horizon. An immediate speed veto and
+a bound on the measured vehicle pose excursion prevent that average from
+hiding movement. The same checks apply at capture and admission, which
+also checks displacement from the captured start against 5 mm, 0.01 rad
 vehicle attitude and 0.005 rad per arm joint. The solver budget starts after
-settling. Startup-paused physics needs no braking release. It captures measured
+settling. A startup-paused plant already at rest can plan without releasing
+the hold. The request captures measured
 pose and joint positions as a stationary reference boundary; measured
 acceleration remains feedback and is not a boundary command. This admits a
 bounded initial velocity tracking error, not a moving-start trajectory.

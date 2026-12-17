@@ -182,7 +182,7 @@ Replay reset prepares the robot before each pass.
 - On hardware, ``reset.hardware_settle`` uses the configured controller to move
   the physical system toward the requested initial condition before playback.
 
-For payload identification profiles, keep ``robot_dynamics_profile`` matched to
+For payload replays, keep ``robot_dynamics_profile`` matched to
 the payload being tested.
 
 Repeated Passes

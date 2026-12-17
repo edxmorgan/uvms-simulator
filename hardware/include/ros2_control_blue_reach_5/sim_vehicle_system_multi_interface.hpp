@@ -19,7 +19,6 @@
 
 #include "ros2_control_blue_reach_5/vehicle_sensor_mounts.hpp"
 #include "ros2_control_blue_reach_5/vehicle_disturbance_noise_adaptation.hpp"
-#include "ros2_control_blue_reach_5/identification_sample.hpp"
 #include "ros2_control_blue_reach_5/disturbance_receiver.hpp"
 #include <chrono>
 #include <array>
@@ -50,7 +49,6 @@
 #include "ros2_control_blue_reach_5/srv/reset_sim_uvms.hpp"
 #include "ros2_control_blue_reach_5/srv/set_sim_dynamics.hpp"
 #include "ros2_control_blue_reach_5/srv/get_sim_dynamics.hpp"
-#include "ros2_control_blue_reach_5/msg/vehicle_identification.hpp"
 
 #include "ros2_control_blue_reach_5/state.hpp"
 #include "ros2_control_blue_reach_5/custom_hardware_interface_type_values.hpp"
@@ -130,9 +128,6 @@ namespace ros2_control_blue_reach_5
 
     private:
         friend struct SimEstimatorTestAccess;
-        using Identification = ros2_control_blue_reach_5::msg::VehicleIdentification;
-        void receive_retained_model(const Identification &message);
-        void apply_retained_model();
         void restore_nominal_estimator_model();
         void reset_vehicle_simulation_state();
         void reset_vehicle_simulation_state(
@@ -225,7 +220,6 @@ namespace ros2_control_blue_reach_5
         double sensor_elapsed_{0.0}; // completed dynamics time since reset
         std::array<double, 9> sensor_dvl_factor_{}; // lower factor of body-FRD covariance
         std::array<double, 7> sensor_noise_std_{};
-        uvms::identification::HardwareSample identification_sample_;
         std::atomic<bool> sensor_noise_requested_{true};
         double sensor_noise_enabled_{1.0}; // Applied on the completed-step sampling boundary.
         double apply_sensor_noise(double value) const { return sensor_noise_enabled_ ? value : 0.0; }
@@ -235,17 +229,9 @@ namespace ros2_control_blue_reach_5
         double P_diag_[18];
         std::array<double,36> disturbance_covariance_{};
         DisturbanceStateMetadata<6> disturbance_metadata_;
-        std::vector<double> calibrated_estimator_parameters_;
+        std::vector<double> shared_estimator_parameters_;
         casadi::DM estimator_nominal_parameters_; // Active EKF model, never plant-profile readback
         std::array<double, 33> estimator_model_readback_{};
-        rclcpp::Subscription<Identification>::SharedPtr retained_model_subscription_;
-        std::optional<Identification> pending_retained_model_;
-        std::chrono::steady_clock::time_point retained_model_received_;
-        rclcpp::Time estimator_model_reset_stamp_{0, 0, RCL_ROS_TIME};
-        double estimator_model_retained_ = 0.0;
-        double estimator_model_epoch_ = -1.0;
-        double estimator_model_accepted_time_ = -1.0;
-        bool estimator_model_net_weight_only_ = false;
         casadi::DM estimator_applied_input_ = casadi::DM::zeros(6, 1);
         double estimator_step_ = 0.0;
         int64_t estimator_completed_time_ns_{0};

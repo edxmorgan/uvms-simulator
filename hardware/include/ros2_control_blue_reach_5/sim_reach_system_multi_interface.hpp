@@ -1,4 +1,5 @@
 #include "ros2_control_blue_reach_5/active_model.hpp"
+#include "ros2_control_blue_reach_5/arm_observer_model.hpp"
 // Copyright (C) 2024 Edward Morgan
 //
 // This program is free software: you can redistribute it and/or modify
@@ -19,9 +20,6 @@
 
 #include <array>
 #include "ros2_control_blue_reach_5/disturbance_state_metadata.hpp"
-#include "ros2_control_blue_reach_5/arm_identification_sample.hpp"
-#include "ros2_control_blue_reach_5/identified_arm_model.hpp"
-#include "ros2_control_blue_reach_5/msg/arm_identification.hpp"
 #include "ros2_control_blue_reach_5/disturbance_receiver.hpp"
 #include <chrono>
 #include <condition_variable>
@@ -122,21 +120,6 @@ namespace ros2_control_blue_reach_5
         friend struct ArmEstimatorTestAccess;
         bool disturbance_estimator_enabled_{false};
         bool select_state_estimator();
-        uvms::arm_identification::Sample identification_sample_;
-        using ArmIdentification=ros2_control_blue_reach_5::msg::ArmIdentification;
-        void receive_identified_model(const ArmIdentification &message);
-        void apply_identified_models();
-        void clear_identified_model(int subsystem);
-        void reset_identified_models();
-        std::array<std::optional<ArmIdentification>,2> pending_identified_models_;
-        std::array<rclcpp::Subscription<ArmIdentification>::SharedPtr,2> identification_subscriptions_;
-        std::array<std::chrono::steady_clock::time_point,2> identified_model_received_{};
-        std::array<double,6> identification_ack_{0,-1,-1,0,-1,-1};
-        std::array<double,3> gripper_model_readback_{300,400,0};
-        std::array<uint64_t,2> identification_epoch_seen_{};
-        std::array<int64_t,2> identification_stamp_seen_{};
-        rclcpp::Time identified_model_reset_stamp_{0,0,RCL_ROS_TIME};
-        uvms::arm_identification::GripperObserver gripper_observer_;
         double gripper_applied_input_=0;
 
         void reset_joint_simulation_state();
@@ -178,7 +161,8 @@ namespace ros2_control_blue_reach_5
         // Four dynamic joints, ordered e/d/c/b: [q(4), dq(4), torque disturbance(4)].
         // The independent gripper retains its existing acceleration filter.
         casadi::DM arm_x_est_, arm_P_est_, arm_Q_, arm_R_;
-        std::vector<double> calibrated_arm_model_, calibrated_gripper_model_;
+        std::vector<double> shared_arm_model_;
+        std::array<double, 3> shared_gripper_model_{300., 400., 0.};
         casadi::DM estimator_applied_input_, estimator_nominal_parameters_;
         casadi::DM estimator_completed_lock_mask_;
         casadi::DM estimator_lower_limits_, estimator_upper_limits_, estimator_completed_contact_;
@@ -198,6 +182,7 @@ namespace ros2_control_blue_reach_5
 
         std::shared_ptr<rclcpp::Node> node_frames_interface_;
         ActiveModelEndpoint active_model_endpoint_;
+        uvms::arm_model::GripperObserver gripper_observer_;
         void apply_active_model(const msg::ActiveModel &model);
         std::shared_ptr<rclcpp::executors::SingleThreadedExecutor> executor_;
         std::thread spin_thread_;

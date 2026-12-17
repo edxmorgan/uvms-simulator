@@ -48,16 +48,7 @@ def test_hardware_gpio_count_matches_driver_initialization(manual, dvl, real):
     assert {f'estimated_disturbance.process_covariance.{i}.{j}' for i in range(6) for j in range(6)} <= set(names)
     assert {'estimated_disturbance.'+k for k in ('posterior_time.sec', 'posterior_time.nanosec', 'generation', 'coordinates')} <= set(names)
     assert {'estimator_noise.'+n for n in ['enabled', 'applied_fit_count', 'dropped', 'failed', 'fit_seconds', 'endpoint_step']} <= set(names)
-    identification = {'identification.' + name for name in
-        ['valid', 'generation', 'step', 'time', 'period', 'depth']
-        + [f'attitude.{i}' for i in range(3)]
-        + [f'{group}.{i}' for group in ['velocity', 'wrench'] for i in range(6)]}
-    assert {n for n in names if n.startswith('identification.')} == identification
-    if real == 'false':
-        assert {'estimator_model_retained', 'estimator_model_epoch',
-                'estimator_model_accepted_time', 'dynamics_time'} <= set(names)
-    else:
-        assert 'dynamics_time' not in names
+    assert ('dynamics_time' in names) == (real == 'false')
 
 
 @pytest.mark.parametrize('estimator', [None, 'kinematic_kalman', 'disturbance_ekf'])
@@ -213,17 +204,12 @@ def test_arm_disturbance_gpio_contract(real, locks):
         assert 'arm_joint_locks' not in params
     gpio = ET.fromstring(doc.toxml()).find('ros2_control/gpio')
     names = [s.attrib['name'] for s in gpio.findall('state_interface')]
-    assert len(names) == len(set(names)) == (190 if real == 'true' else 199)
-    assert {'identification.time', 'identification.supported'} <= set(names)
-    assert {f'identification.{field}.{i}' for field in ('position', 'velocity', 'impulse', 'valid', 'generation') for i in range(5)} <= set(names)
-    assert {f'identification.context.{i}' for i in range(15)} <= set(names)
+    assert len(names) == len(set(names)) == 148
     assert {f'estimated_disturbance.covariance.{i}.{j}' for i in range(4) for j in range(4)} <= set(names)
     assert {f'estimated_disturbance.process_covariance.{i}.{j}' for i in range(4) for j in range(4)} <= set(names)
     assert {'estimated_disturbance.'+k for k in ('posterior_time.sec', 'posterior_time.nanosec', 'generation', 'coordinates')} <= set(names)
     if real == 'false':
         assert {'estimator_step', 'estimator_valid'} <= set(names)
-        assert {f'identification.{field}.{i}' for field in ('position', 'velocity', 'impulse', 'valid', 'generation') for i in range(5)} <= set(names)
-        assert {f'identification.context.{i}' for i in range(15)} <= set(names)
         assert {f'estimator_nominal_parameter.{i}' for i in range(81)} <= set(names)
         assert {f'estimated_disturbance.torque.{axis}' for axis in 'edcb'} <= set(names)
         assert {f'estimated_disturbance.variance.torque.{axis}' for axis in 'edcb'} <= set(names)
@@ -314,16 +300,6 @@ def test_standard_launch_resolves_urdf_before_selecting_feedback_joints(tmp_path
     estimator = 'kinematic_kalman' if count == '1' else 'disturbance_ekf'
     if count == '2':
         context.launch_configurations['state_estimator'] = estimator
-        import json
-        reports=[]
-        for index in range(1, int(count)+1):
-            for subsystem, size in [('vehicle',27),('arm',48),('gripper',3)]:
-                path=tmp_path/f'calibration_{index}_{subsystem}.json'
-                path.write_text(json.dumps(dict(schema_version=1,state='complete',validated=True,
-                    estimator='kinematic_kalman', feedback_controller='PID', model_free_control=True,hardware=False,robot=f'robot_{index}_',subsystem=subsystem,
-                    diagnostic=dict(retained_valid=True,retained_parameters=[1.]*size,model_context=[0.]*15))))
-                reports.append(str(path))
-        context.launch_configurations['calibration_reports']=json.dumps(reports)
 
     actions = module.launch_setup(context)
     assert actions

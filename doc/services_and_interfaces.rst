@@ -607,210 +607,25 @@ Inspect one robot's live metric stream with:
 
    ros2 topic echo /robot_1_/performance/controller
 
-Vehicle identification
-----------------------
-
-Build both the simulator and SimLab with a working MOSEK SDK/license::
-
-   colcon build --packages-select ros2_control_blue_reach_5 simlab \
-     --cmake-args -DUVMS_BUILD_VEHICLE_IDENTIFIER=ON -DUVMS_BUILD_ARM_IDENTIFIER=ON \
-     -DUVMS_MOSEK_PLATFORM="$HOME/mosek/11.0/tools/platform/linux64x86"
-   source install/setup.bash
-
-Interactive mode starts the identifier nodes idle. Use **Model Calibration** in
-the RViz interactive-marker menu to explicitly start a calibration session.
-No separate sensor YAML is needed. Use submerged, uncoupled, zero-current motion
-with effort control. Vary translation and rotation; hovering cannot identify a
-full model. Initial collection takes about 104 seconds at 10 Hz, followed by
-validation on new measurements.
-
-Read the short status::
-
-   ros2 topic echo /vehicle_identification/robot_1_IOs/summary --field data
-
-Run the automated solver and noisy CPU-plant qualification from the workspace::
-
-   ./build/ros2_control_blue_reach_5/test_identification_solver
-
-``/vehicle_identification/<robot GPIO>/candidate`` contains detailed results.
-Calibration uses the kinematic Kalman filter for PID feedback and raw sensor
-observations for fitting. It never applies candidate or retained parameters to
-the estimator, controller or plant during the session. Set ``vehicle_identifier_config:=off`` to disable it.
-
-Hardware uses ``vehicle_identification_hardware.yaml``. Confirm thrust
-calibration and model assumptions in that configuration before enabling it.
-Hardware models are observation-only and require independent validation before
-use in control.
-
-
-Manipulator identification
---------------------------
-
-The build above enables both identifiers. Interactive mode keeps arm
-identification idle until a calibration session is requested; use ``arm_identifier_config:=off`` to disable it.
-
-Hardware arm identification is observation-only: it uses the same 48-parameter
-model and validation, but does not update the hardware EKF or controller.
-It interpolates serial feedback to a common receive-time watermark and integrates
-current-derived torque. This torque is not a calibrated torque-sensor reading.
-Use a fixed base, no payload or external contact, and verify the current-to-torque
-calibration. Air measurements do not qualify a model for underwater operation.
-The hardware gripper is excluded pending current/force calibration.
-
-Launch the physical arm with a simulated vehicle::
-
-   ros2 launch ros2_control_blue_reach_5 robot_system_multi_interface.launch.py \
-     use_vehicle_hardware:=false use_manipulator_hardware:=true \
-     sim_robot_count:=0 task:=interactive
-   ros2 topic echo /arm_identification/robot_real__arm_IOs/summary --field data
-
-The ``hardware_context`` identifier parameter is gravity (3), base pose (6),
-and world pose (6). Its default matches the simulation model; set it in a custom
-``arm_identifier_config`` YAML if the physical mounting differs.
-
-Use uncoupled simulation with zero payload and no injected loads or Stribeck
-friction. Move all four arm joints through different configurations, speeds and
-both directions. Avoid joint stops; locked-joint measurements are excluded.
-Arm windows containing speeds below ``min_sliding_speed`` (default 0.005 rad/s)
-are excluded: near-stationary Coulomb friction cannot be inferred from velocity
-sign. Set this speed above the measurement resolution. Increase actual joint motion if collection stalls; changing targets alone
-is not sufficient.
-Move the gripper separately to identify its mass, damping and stiffness.
-Collection takes at least 32 seconds, then validation requires new varied motion.
-
-Read the status::
-
-   ros2 topic echo /arm_identification/robot_1__arm_IOs/summary --field data
-
-The ``/arm`` and ``/gripper`` topics under that prefix contain candidates,
-retained models, excitation rank and independent prediction errors.
-``needs varied joint motion`` means the available data cannot resolve the model;
-more stationary samples will not help. A rejected replacement preserves the
-previous validated model unless later measurements repeatedly contradict it.
-
-Calibration sessions and reports
---------------------------------
-
-Select **Model Calibration -> Vehicle / Arm / Gripper -> Start task calibration**.
-**Progress and results** opens a read-only panel with candidate and validated
-parameters, information rank, normalized independent prediction RMS, diagnostics
-and the saved report path. **Cancel calibration** stops the session. Identifiers
-must be built and their MOSEK preflight must succeed before motion can start.
-
-The session uses the existing CmdReplay controller with ordinary PID reference
-tracking. Select the tuned PID first. Its effective gains, actuator limits and
-gravity/model feedforward remain unchanged. Reports record the complete PID
-configuration and its hash; changing it during a session invalidates that session.
-The other subsystem holds its measured starting pose with the same PID.
-Other feedback controllers and disturbance EKF feedback are rejected. Fitting
-uses raw sensor observations and measured motor-current-derived torque on the
-hardware arm, or the applied actuator input in simulation. PID feedforward is
-never substituted for measured torque. A prior feedforward model can affect
-tracking and excitation quality; it does not supply the identification target.
-
-The 240-second task is derived from key poses in the existing
-``stabilization_tracking_pid`` profile. Smooth transit/inspection views,
-reach/retract motions, and gripper opening/closing replace periodic dither.
-A later task pass uses a different order to check independent prediction quality.
-References begin/end at the measured pose, remain inside actuator travel margins,
-and are checked against joint velocity limits before motion starts.
-The actual sensor observations and applied input, not references, enter fitting.
-The original replay profiles and recordings are not overwritten. The previous
-replay configuration is restored when the session ends; PID configuration is
-never overridden by calibration.
-Loss of command ownership, stale diagnostics, failed fitting or cancellation ends
-the session. Completing the motion alone does not validate a model.
-
-Reports, exact reference arrays and raw observation packets are saved under
-``~/ros_ws/calibrations/<robot prefix>/`` with unique session IDs. Reports contain
-parameters, validation diagnostics, reference and observation paths with SHA-256 hashes. Normalized RMS
-at or below 1 passes the configured error scale; -1 means not evaluated. These
-engineering limits are not statistical confidence bounds. Arm inertial
-parameters and submerged W/B include nonunique representatives: assess the
-observable combinations and independent predictions, not individual truth claims.
-
-For simulated arm calibration, launch with ``arm_joint_locks:=false`` to release
-the artificial joint brakes. Locked-joint reactions are unmeasured and cannot
-be treated as actuator torque; the normal launch default remains unchanged.
-The session rejects this unsupported setup before motion.
-
-Hardware excitation also requires ``calibration_hardware_qualified:=true`` for
-an operator-prepared setup: fixed-base arm with checked current-to-torque
-conversion, or submerged vehicle with valid DVL and calibrated thrust. Set the
-vehicle identifier's existing hardware configuration confirmation after checking
-its assumptions. The vehicle task uses reduced translation on hardware; arm tasks retain their
-operational joint range subject to the robot's limits. Prepare clearance for the
-derived task path before enabling hardware calibration. Hardware gripper identification
-remains unavailable until its current-to-force calibration is qualified. Dry
-vehicle tests cannot qualify the vehicle dynamics model with invalid DVL.
-
-Service clients use the same workflow as the menu::
-
-   ros2 service call /backend/robot_command simlab/srv/BackendRobotCommand \
-     "{robot_index: 0, command: calibration_start, name: vehicle}"
-   ros2 service call /backend/robot_command simlab/srv/BackendRobotCommand \
-     "{robot_index: 0, command: calibration_status}"
-   ros2 service call /backend/robot_command simlab/srv/BackendRobotCommand \
-     "{robot_index: 0, command: calibration_cancel}"
-
 One active model for controllers and estimators
 -----------------------------------------------
 
-After a successful calibration, select **Model Calibration -> Apply validated
-models**. This merges the newly validated vehicle/arm/gripper results into one
-active model for the selected robot. The same version is delivered to PID model
-feedforward, inverse dynamics, SMC, every OGES controller, whole-body planning and
-the native observer models. Estimated candidates are never applied automatically.
-The simulator's hidden plant parameters are independent and are not changed.
+At launch, the model registry shares the bundled nominal profile across
+controllers, whole-body planning, and native observers.
 
-The registry stages and validates both native components, updates all controller
-model layouts, then waits for native control-cycle acknowledgement. Motion is
-stopped during this transaction and requires an explicit new execution action.
-Failure restores the previous model across consumers; a failed rollback leaves
-motion disabled. Native identifier topics cannot bypass this boundary. Periodic
-version checks detect a restarted or inconsistent consumer and stop motion before
-resynchronizing it. PID gains and actuator limits are not model parameters and
-are not changed by Apply.
+The controller configuration service's ``set_model`` operation can select a
+nominal profile for an inactive or held simulated robot. The registry stages
+changes with both native components, waits for control-cycle acknowledgement,
+and restores the prior model if an update fails. PID gains and actuator limits
+are configured separately.
 
-The authoritative model is saved atomically at
-``~/.config/uvms/models/<robot prefix>/<hardware configuration>/active.json``.
-For example, a fully physical robot uses ``vehicle_hardware__arm_hardware``;
-a simulated vehicle with a physical arm uses ``vehicle_sim__arm_hardware``.
-These configurations retain independent models, so switching launch flags cannot
-reuse simulation calibration on hardware or block startup with a different identity.
-Older files directly under the robot prefix are preserved and copied into their
-matching configuration on first use. The active file contains the complete
-parameter profile, calibration flags/provenance, revision and SHA-256. Concurrent
-sessions cannot silently overwrite a newer version. Individual calibration JSON
-reports and observation archives remain immutable audit evidence; they are not
-separate live model sources.
+Profile selection applies to the current session. The disturbance EKF is
+opt-in for fully simulated launches. Physical feedback uses kinematic Kalman.
 
-**Progress and results** displays the active version, estimator mode, pending
-validated results and active versus fitted parameters. Its buttons also allow
-importing old validated reports or a nominal model profile. Importing a nominal
-profile clears calibration qualification and selects kinematic Kalman. All such
-updates go through the same shared-model transaction, including the existing
-controller configuration ``set_model`` operation.
-
-Choose **Use calibrated EKF** after all required model components have been
-calibrated and applied. The estimator changes at a control-cycle boundary without
-restarting ROS. Navigation/joint position and velocity estimates are retained;
-old-model disturbance states/covariance are discarded. **Use kinematic Kalman**
-returns to model-independent feedback before another calibration.
-
-At startup, ``state_estimator:=disturbance_ekf`` reads the active model store.
-Without a complete validated active model, simulation starts in kinematic Kalman
-with a diagnostic instead of requiring report filenames. ``calibration_reports``
-remains an optional compatibility import for older saved results. Physical arm
-EKF state feedback remains unqualified; physical model updates can still be
-applied to its controllers and observer model in kinematic mode.
-
-The committed snapshot is available on ``/active_model/<robot prefix>``
-(``ros2_control_blue_reach_5/msg/ActiveModel``). Native endpoints
-``/<prefix>set_vehicle_model`` and ``/<prefix>set_arm_model`` use
-``ros2_control_blue_reach_5/srv/SetActiveModel`` with prepare/commit/abort/status
-operations. The frontend registry owns these transactions; consumers acknowledge
-the full committed parameter snapshot, not merely message receipt.
+The committed snapshot is published on ``/active_model/<robot prefix>``.
+The registry uses ``/<prefix>set_vehicle_model`` and
+``/<prefix>set_arm_model`` with ``ros2_control_blue_reach_5/srv/SetActiveModel``
+to synchronize the consumers.
 
 Disturbance interfaces
 ----------------------

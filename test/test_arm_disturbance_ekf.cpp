@@ -24,25 +24,23 @@ TEST(DisturbanceMetadata, PreservesPosteriorEpochFullDensityAndReset) {
 }
 
 struct ArmEstimatorTestAccess {
-  static void calibrated_reset() {
+  static void shared_model_reset() {
     SimReachSystemMultiInterfaceHardware h;
     h.disturbance_estimator_enabled_=true;
     h.info_.joints.resize(5);h.hw_joint_struct_.resize(5);
     auto packed=casadi::DM::vertcat(pack_manipulator_dynamics(default_manipulator_dynamics()));
-    h.calibrated_arm_model_.resize(81);
-    for(int i=0;i<81;++i)h.calibrated_arm_model_[i]=double(packed(i));
-    h.calibrated_arm_model_[0]*=1.03;
-    h.calibrated_gripper_model_={320.,380.,20.};
+    h.shared_arm_model_.resize(81);
+    for(int i=0;i<81;++i)h.shared_arm_model_[i]=double(packed(i));
+    h.shared_arm_model_[0]*=1.03;
+    h.shared_gripper_model_={320.,380.,20.};
     h.reset_joint_estimators();
-    EXPECT_DOUBLE_EQ(double(h.estimator_nominal_parameters_(0)),h.calibrated_arm_model_[0]);
-    EXPECT_DOUBLE_EQ(h.estimator_model_readback_[0],h.calibrated_arm_model_[0]);
-    h.reset_identified_models();h.apply_identified_models();
-    EXPECT_DOUBLE_EQ(double(h.estimator_nominal_parameters_(0)),h.calibrated_arm_model_[0]);
+    EXPECT_DOUBLE_EQ(double(h.estimator_nominal_parameters_(0)),h.shared_arm_model_[0]);
+    EXPECT_DOUBLE_EQ(h.estimator_model_readback_[0],h.shared_arm_model_[0]);
+    EXPECT_DOUBLE_EQ(double(h.estimator_nominal_parameters_(0)),h.shared_arm_model_[0]);
     h.hw_joint_struct_[4].current_state_.position=.006;
     h.seed_joint_estimator_from_state(4,h.hw_joint_struct_[4].current_state_);
     EXPECT_DOUBLE_EQ(h.gripper_observer_.model[0],320.);
     EXPECT_DOUBLE_EQ(h.gripper_observer_.x[0],.006);
-    EXPECT_EQ(h.identification_ack_[3],1.);
   }
   static void kinematic_default() {
     using casadi::DM;
@@ -552,29 +550,8 @@ TEST(ArmDisturbanceEKF, SubnormalIntegrationPreservesNormalMotionAndArithmeticMo
   }
 }
 
-#include "ros2_control_blue_reach_5/calibration_admission.hpp"
-#include "ros2_control_blue_reach_5/nominal_vehicle_parameters.hpp"
-#include <sstream>
-TEST(CalibrationAdmission, EKFCannotLoadMissingMalformedOrNonphysicalModel) {
-  std::map<std::string,std::string> parameters;
-  EXPECT_THROW(uvms::calibration::vehicle(parameters),std::invalid_argument);
-  parameters["calibration_validated"]="true";
-  parameters["calibrated_vehicle_parameters"]="1 2";
-  EXPECT_THROW(uvms::calibration::vehicle(parameters),std::invalid_argument);
-  const auto nominal=ros2_control_blue_reach_5::default_nominal_vehicle_parameters();
-  std::ostringstream text;
-  for(int i=0;i<27;++i)text<<nominal[i]<<' ';
-  parameters["calibrated_vehicle_parameters"]=text.str();
-  auto model=uvms::calibration::vehicle(parameters);
-  EXPECT_EQ(model.size(),33u);
-  for(int i=27;i<33;++i)EXPECT_EQ(model[i],0.);
-  auto invalid=text.str();invalid.replace(0,invalid.find(' '),"-1");
-  parameters["calibrated_vehicle_parameters"]=invalid;
-  EXPECT_THROW(uvms::calibration::vehicle(parameters),std::invalid_argument);
-}
-
-TEST(CalibrationAdmission, ValidatedArmBaselineSurvivesResetAndIdleIdentifier) {
-  ros2_control_blue_reach_5::ArmEstimatorTestAccess::calibrated_reset();
+TEST(ArmDisturbanceEKF, SharedModelSurvivesReset) {
+  ros2_control_blue_reach_5::ArmEstimatorTestAccess::shared_model_reset();
 }
 
 TEST(KinematicGyro, DirectRateObservationAvoidsAttitudeDifferentiationLag) {
