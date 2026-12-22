@@ -83,31 +83,20 @@
       <child link="${prefix}ballast_link" />
     </joint>
 
+    <xacro:include filename="$(find ros2_control_blue_reach_5)/blue/xacro/lumen_light/urdf.xacro" />
     <!-- Lumen emitter frames: +X is the beam direction. Shared by all scene consumers. -->
-    <link name="${prefix}lumen_1_link" />
-    <joint name="${prefix}lumen_1_joint" type="fixed">
-      <parent link="${prefix}base_link" />
-      <child link="${prefix}lumen_1_link" />
+    <xacro:lumen_light_urdf prefix="${prefix}" id="1" parent="${prefix}base_link">
       <origin xyz="0.2 0.185 0.10265" rpy="0 0 0" />
-    </joint>
-    <link name="${prefix}lumen_2_link" />
-    <joint name="${prefix}lumen_2_joint" type="fixed">
-      <parent link="${prefix}base_link" />
-      <child link="${prefix}lumen_2_link" />
+    </xacro:lumen_light_urdf>
+    <xacro:lumen_light_urdf prefix="${prefix}" id="2" parent="${prefix}base_link">
       <origin xyz="0.2 -0.185 0.10265" rpy="0 0 0" />
-    </joint>
-    <link name="${prefix}lumen_3_link" />
-    <joint name="${prefix}lumen_3_joint" type="fixed">
-      <parent link="${prefix}base_link" />
-      <child link="${prefix}lumen_3_link" />
+    </xacro:lumen_light_urdf>
+    <xacro:lumen_light_urdf prefix="${prefix}" id="3" parent="${prefix}base_link">
       <origin xyz="0.21 0.185 -0.058" rpy="0 0 0" />
-    </joint>
-    <link name="${prefix}lumen_4_link" />
-    <joint name="${prefix}lumen_4_joint" type="fixed">
-      <parent link="${prefix}base_link" />
-      <child link="${prefix}lumen_4_link" />
+    </xacro:lumen_light_urdf>
+    <xacro:lumen_light_urdf prefix="${prefix}" id="4" parent="${prefix}base_link">
       <origin xyz="0.21 -0.185 -0.058" rpy="0 0 0" />
-    </joint>
+    </xacro:lumen_light_urdf>
 
     <!-- Imports -->
     <xacro:include filename="$(find ros2_control_blue_reach_5)/alpha/urdf/alpha_5.urdf.xacro" />

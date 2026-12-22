@@ -1,0 +1,15 @@
+<?xml version="1.0"?>
+<robot xmlns:xacro="http://ros.org/wiki/xacro">
+
+  <xacro:macro name="lumen_light_urdf"
+               params="prefix id parent *origin">
+
+    <link name="${prefix}lumen_${id}_link" />
+    <joint name="${prefix}lumen_${id}_joint" type="fixed">
+      <parent link="${parent}" />
+      <child link="${prefix}lumen_${id}_link" />
+      <xacro:insert_block name="origin" />
+    </joint>
+  </xacro:macro>
+
+</robot>
