@@ -333,10 +333,6 @@ class SimCameraRendererNode(Node):
 
     def _setup_robot_lights(self):
         from bringup.scene_runtime import robot_link_owners
-        # Light poses belong to the robot description, just like visual poses.
-        # Recreate lights after scene replacement; never accumulate duplicates.
-        # VTK otherwise creates a camera headlight when every lamp is off,
-        # including startup before physical TF arrives.
         self.pyvista_plotter.renderer.AutomaticLightCreationOff()
         self.pyvista_plotter.remove_all_lights()
         self.rov_lights = []
@@ -346,8 +342,6 @@ class SimCameraRendererNode(Node):
             light = pv.Light(color='white', light_type='scene light', positional=True,
                              cone_angle=LAMP_CONE_DEG, intensity=LAMP_INTENSITY, exponent=LAMP_EXPONENT)
             light.attenuation_values = LAMP_ATTENUATION
-            # Keep a zero-intensity light enabled: VTK's no-active-light path
-            # renders surfaces unlit instead of dark.
             light.intensity = 0.0
             self.pyvista_plotter.add_light(light)
             self.rov_lights.append((light, frame))
